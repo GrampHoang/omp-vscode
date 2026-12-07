@@ -1,130 +1,42 @@
-# Oh My Pi Chat
+# OMP Chat Extend for VS Code
 
-A VS Code extension that gives [Oh My Pi (`omp`)](https://omp.sh/) a **Copilot / Cursor-style chat sidebar**.
+A sidebar for [Oh My Pi](https://github.com/can1357/oh-my-pi), not a second agent. The extension starts the configured `omp` in the extension host workspace. OMP owns the model, tools, prompts, permissions, queues, sessions, plugins and billing. Reference release: [v19.4.8](https://github.com/can1357/oh-my-pi/releases/tag/v19.4.8). The extension does not install or update OMP in the background.
 
-It launches a local `omp --mode rpc` session and streams replies, thinking, and tool activity into a modern webview chat UI.
+## Start
 
-## Features
+1. Install OMP on the machine running the VS Code extension host (also applies to WSL/Remote). Configure a model and credentials in OMP as usual. OMP must have a selectable model even for a read-only RPC session.
+2. Open a trusted workspace in VS Code 1.90 or later. Choose **OMP Extend** in the Activity Bar or run **OMP Extend: Open Chat**. Set `ompChatExtend.ompPath` if `omp` isn't on the extension host's PATH.
+3. Type `/` to see the commands actually available to this session, including installed skills and extensions. VS Code shortcuts are identified separately. Enter submits a prompt; while busy, input uses OMP's queue. The stop button uses OMP's abort; it doesn't declare the session settled.
+4. Submit `.` or `c` alone to continue without adding a prompt. On OMP 19.4.8 the sidebar honors the session's `input.continueShortcuts`, including `[]` to send both as ordinary text. Attachments and explicit follow-ups remain ordinary input.
 
-- Multi-tab chats (each tab is its own `omp` session)
-- Agent-generated session titles on tabs (tiny/smol title model; disable with `ompChat.autoTitle`)
-- Right-click a chat tab to rename / view / export / copy the full session as plain text
-- Restores all open omp chat tabs/sessions after VS Code restarts or force-quits
-- History button lists all past omp sessions for the workspace and can resume any of them
+| Want to… | Use |
+| --- | --- |
+| Change model, effort, queue policy, compaction or retry | **OMP: Session Actions**. The context meter opens this session's native statistics; `/usage` and `/stats` keep their upstream meanings. |
+| Inspect goals, phased todos, subagents or side questions | **Session Actions**. Read child detail on demand; BTW answers stay separate unless explicitly injected. |
+| Resume, navigate branches, label, fork or export | **OMP: Session History and Branches**, the history button, or a tab's context menu. Restores use exact IDs. An ownership conflict is not permission to fork automatically. |
+| Share a transcript | Choose **Share privately…** and confirm the target. OMP publishes it. The full URL is a read capability; the extension does not automatically copy it or add it to chat. |
+| Inspect settings, skills, plugins, usage or maintenance operations | **OMP: Operator Actions**. Runs an allowlisted official CLI operation on demand. Changes show the actual target and effect before execution; terminal-only operations explain why. |
+| Answer an extension or tool question | Use the native controls above the composer. Answers, cancellation and timeouts belong to the originating session/request. Provider sign-in and sign-out are in the `…` menu. |
+| Dictate into a draft or use live audio | **OMP: Voice and Dictation**. Select the OMP host or client device explicitly. Dictation fills a draft and never sends it. Availability depends on OMP configuration, device permissions and provider. |
+| Attach editor or terminal context | Paperclip, `@` mentions, paste/drag, or Explorer/editor context actions. Terminal output requires VS Code shell integration and a command captured after the extension activated. |
 
-- Model picker button (lists `omp models --json`, restarts session on change)
-- Per-session context usage meter from omp `get_state.contextUsage`
+Collapsed tools mount a summary, not their entire output. Open a result or an older page when you need it. Hidden and background chats continue receiving OMP events without pushing their transcripts through the visible webview. Tool results, forms and markdown are treated as data; the webview cannot invoke arbitrary host commands.
 
+## Settings and shortcuts
 
-- Activity-bar **Chat** sidebar (Copilot-like)
-- Streaming assistant responses over omp RPC
-- Collapsible **thinking** blocks
-- Live **tool call** cards
-- Attach current file / selection from the editor context menu
-- New chat, stop generation, restart session
-- Settings for model, thinking level, approval mode, auto-approve
+Search `ompChatExtend` in Settings. `profile` selects an OMP profile for chat and operator actions. `model`, `thinking`, `approvalMode` and `autoApprove` are launch overrides; the UI doesn't assume unrestricted access. `continueLastSession` restores exact tab identities, not `--continue`. `autoTitle` lets OMP name a new conversation after its first completed turn. `wordPrediction` is off by default and can use the configured model when enabled. `extraArgs` takes individual launch arguments; the tab owns its process mode, workspace and session target.
 
-## Prerequisites
-
-1. Install Oh My Pi so `omp` is on your `PATH`
-2. Configure provider auth the same way you do for the terminal CLI
-3. VS Code `1.90+`
+`Ctrl+Shift+;` opens chat; `Ctrl+Shift+'` sends the current selection. On macOS use `Cmd` instead of `Ctrl`.
 
 ## Develop
 
-```bash
-npm install
+```sh
+npm ci
+npm run compile
 npm run build
+npm run check:omp
 ```
 
-Then press **F5** (`Run Extension`) to open an Extension Development Host.
+`check:omp` compares the inventory to the latest stable GitHub release and reports the npm tag separately, since packages can publish later. It never runs on extension activation. Session controls follow the connected OMP. One-shot operator actions support the audited 19.4.7 and 19.4.8 releases; 19.4.5 and 19.4.6 have a narrower saved-session recovery path.
 
-## Use
-
-1. Open the **OMP** icon in the Activity Bar
-2. Type a prompt and press **Enter**
-3. Optional:
-   - Right-click in the editor → **OMP: Attach Current File**
-   - Select code → **OMP: Send Selection to Chat**
-4. Use the view title buttons for **New Chat**, **Stop**, or **Restart Session**
-
-### Keyboard shortcuts
-
-| Action | macOS | Windows/Linux |
-|---|---|---|
-| Open chat | `Cmd+Shift+;` | `Ctrl+Shift+;` |
-| Send selection | `Cmd+Shift+'` | `Ctrl+Shift+'` |
-
-## Settings
-
-| Setting | Meaning |
-|---|---|
-| `ompChat.ompPath` | Path to `omp` (default: `omp`) |
-| `ompChat.model` | Model override (fuzzy match) |
-| `ompChat.thinking` | Thinking level |
-| `ompChat.approvalMode` | `always-ask` / `write` / `yolo` |
-| `ompChat.autoApprove` | Pass `--auto-approve` |
-| `ompChat.continueLastSession` | Restore all open omp chat tabs/sessions on start (default on; survives VS Code kills) |
-| `ompChat.autoTitle` | Let omp generate a short session title after the first message (default on; restart chats when toggling) |
-| `ompChat.extraArgs` | Extra CLI args |
-| `ompChat.showThinking` | Show/hide thinking blocks in UI |
-| `ompChat.logFileTouches` | Log edit/write/delete touched paths to **OMP File Touches** output channel |
-
-Quick error log: Command Palette → **OMP: Show Error Log** (also in the chat ⋯ menu). Entries persist across reloads and auto-clear after 7 days.
-
-## Architecture
-
-```
-VS Code extension host
-  └─ ChatViewProvider (webview sidebar)
-       └─ SessionManager
-            └─ OmpRpcClient
-                 └─ spawn: omp --mode rpc --cwd <workspace>
-                      stdin/stdout: newline-delimited JSON
-```
-
-Prompt command:
-
-```json
-{ "type": "prompt", "message": "..." }
-```
-
-Stop command:
-
-```json
-{ "type": "abort" }
-```
-
-## Package
-
-```bash
-npm run package
-```
-
-This produces a `.vsix` you can install with:
-
-```bash
-code --install-extension oh-my-pi-chat-0.1.0.vsix
-```
-
-## Notes / roadmap
-
-- Interactive omp questions (`extension_ui_request`: confirm / select / input / editor) render above the composer
-- Edit/write/delete file touches are logged to the **OMP File Touches** output channel (`OMP: Show File Touch Log`)
-- Tool auto-approval still uses `approvalMode` / `autoApprove` (separate from question cards)
-- Multi-workspace root picker and inline apply/diff are natural next steps
-- ACP (`omp acp`) is an alternative transport; this extension uses native `--mode rpc` for richer streaming events
-
-
-## Attachments
-
-- Click **📎** / **Files** / **Folder** in the composer
-- Type `@` in the composer to insert an inline file/folder mention
-- Paste an image from the clipboard into the input (shows as an inline chip)
-- Drag & drop files onto the chat panel
-- Right-click in Explorer → **OMP: Attach to Chat**
-- Attach recent terminal / CMD output via **📎 → Attach terminal output**, `/terminal`, `@terminal`, or the terminal context menu
-
-Paperclip/drag attachments are sent to `omp` as `@/absolute/path` mentions (images/files/folders). `@` autocomplete inserts an inline `@path` mention in the prompt. Code selections and terminal command output are inlined as fenced blocks.
-
-> Terminal capture uses VS Code **shell integration** (default for bash/zsh/pwsh/fish). Run a command in the integrated terminal first, then attach it.
+Press **F5** for an Extension Development Host. `npm run package` produces an installable VSIX. Unit tests use `node --test test/*.test.mjs`; optional Chromium and isolated OMP checks are documented in the relevant test files. See [coverage, external boundaries and UI ideas](TODO.md) for what the sidebar deliberately doesn't implement.

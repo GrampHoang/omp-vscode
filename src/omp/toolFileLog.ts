@@ -63,6 +63,8 @@ export function logToolFileTouch(opts: {
       }
       started.add(opts.id);
       getChannel().appendLine(`[${stamp()}] ${opts.name}  (path unknown)`);
+    } else {
+      started.delete(opts.id);
     }
     return;
   }

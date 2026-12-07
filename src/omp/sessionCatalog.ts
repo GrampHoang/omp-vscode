@@ -1,268 +1,87 @@
-import * as fs from "fs";
-import * as os from "os";
-import * as path from "path";
-import * as readline from "readline";
-import { cleanChatTitle, titleFromUserText } from "./chatTitle";
+import { constants } from "node:fs";
+import { chmod, copyFile, lstat, mkdtemp, open, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { isAbsolute, join } from "node:path";
+import { runOmpCli, type CliScope } from "./cliOperations";
 
 export interface OmpHistorySession {
   id: string;
-  /** Display title (generated title or first user prompt). */
   title: string;
-  /** First user message preview, if any. */
-  preview?: string;
-  cwd: string;
-  createdAt: number;
-  updatedAt: number;
-  filePath: string;
 }
 
-function agentRoot(): string {
-  const fromEnv = process.env.PI_CODING_AGENT_DIR?.trim();
-  if (fromEnv) {
-    return fromEnv;
-  }
-  return path.join(os.homedir(), ".omp", "agent");
+/** v19.4.7 accepts prefixes and paths in some CLI commands; never pass either. */
+export function isFullSessionId(value: string): boolean {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(value);
 }
 
-/** omp stores workspace sessions under sessions/<encoded-cwd>/ */
-export function encodeSessionDirName(cwd: string): string {
-  const home = os.homedir();
-  const resolved = path.resolve(cwd);
-  const rel =
-    resolved === home || resolved.startsWith(home + path.sep)
-      ? path.relative(home, resolved)
-      : resolved;
-  return `-${rel.split(path.sep).filter(Boolean).join("-")}`;
-}
-
-function sameCwd(a: string, b: string): boolean {
-  try {
-    return path.resolve(a) === path.resolve(b);
-  } catch {
-    return a === b;
-  }
-}
-
-function textFromUserContent(content: unknown): string | undefined {
-  if (typeof content === "string" && content.trim()) {
-    return content;
-  }
-  if (!Array.isArray(content)) {
-    return undefined;
-  }
-  const texts: string[] = [];
-  for (const part of content) {
-    if (!part || typeof part !== "object") {
-      continue;
-    }
-    const record = part as Record<string, unknown>;
-    if (record.type === "text" && typeof record.text === "string" && record.text) {
-      texts.push(record.text);
-    }
-  }
-  return texts.length ? texts.join("\n") : undefined;
-}
-
-async function readSessionMeta(
-  filePath: string,
-): Promise<Omit<OmpHistorySession, "filePath"> | undefined> {
-  const stat = await fs.promises.stat(filePath);
-  const stream = fs.createReadStream(filePath, { encoding: "utf8" });
-  const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
-
-  let id = "";
-  let cwd = "";
-  let title = "";
-  let preview = "";
-  let createdAt = stat.mtimeMs;
-  let updatedAt = stat.mtimeMs;
-  let lines = 0;
-
-  try {
-    for await (const line of rl) {
-      lines += 1;
-      if (!line.trim()) {
-        continue;
-      }
-      let row: Record<string, unknown>;
-      try {
-        row = JSON.parse(line) as Record<string, unknown>;
-      } catch {
-        continue;
-      }
-
-      const type = String(row.type ?? "");
-      if (type === "title") {
-        if (typeof row.title === "string" && row.title.trim()) {
-          title = row.title.trim();
-        }
-        if (typeof row.updatedAt === "string") {
-          const parsed = Date.parse(row.updatedAt);
-          if (!Number.isNaN(parsed)) {
-            updatedAt = Math.max(updatedAt, parsed);
-          }
-        }
-      } else if (type === "session") {
-        if (typeof row.id === "string" && row.id.trim()) {
-          id = row.id.trim();
-        }
-        if (typeof row.cwd === "string") {
-          cwd = row.cwd;
-        }
-        if (typeof row.timestamp === "string") {
-          const parsed = Date.parse(row.timestamp);
-          if (!Number.isNaN(parsed)) {
-            createdAt = parsed;
-            updatedAt = Math.max(updatedAt, parsed);
-          }
-        }
-      } else if (type === "message" && !preview) {
-        const message = row.message as Record<string, unknown> | undefined;
-        if (message?.role === "user") {
-          const text = textFromUserContent(message.content);
-          if (text) {
-            preview = text;
-          }
-        }
-      } else if (typeof row.timestamp === "string") {
-        const parsed = Date.parse(row.timestamp);
-        if (!Number.isNaN(parsed)) {
-          updatedAt = Math.max(updatedAt, parsed);
-        }
-      }
-
-      // Title rows are often appended after the first turn finishes. Keep
-      // scanning until we see one (or hit a higher cap) so history shows the
-      // agent title instead of a truncated first prompt.
-      if (id && title && lines >= 8) {
-        break;
-      }
-      if (lines >= 250) {
-        break;
-      }
-    }
-  } finally {
-    rl.close();
-    stream.destroy();
-  }
-
-  if (!id) {
-    const base = path.basename(filePath, ".jsonl");
-    const underscored = base.match(/_([0-9a-f-]{20,})$/i);
-    if (underscored?.[1]) {
-      id = underscored[1];
-    }
-  }
-  if (!id) {
-    return undefined;
-  }
-
-  const display = title || titleFromUserText(preview) || "New chat";
-  return {
-    id,
-    title: display,
-    preview: preview ? cleanChatTitle(preview, 80) : undefined,
-    cwd,
-    createdAt,
-    updatedAt,
-  };
-}
-
-async function listJsonlFiles(dir: string): Promise<string[]> {
-  let entries: fs.Dirent[];
-  try {
-    entries = await fs.promises.readdir(dir, { withFileTypes: true });
-  } catch {
-    return [];
-  }
-  return entries
-    .filter((entry) => entry.isFile() && entry.name.endsWith(".jsonl"))
-    .map((entry) => path.join(dir, entry.name));
-}
-
-/**
- * List omp session history for a workspace cwd (newest first).
- */
-export async function listOmpSessions(cwd: string): Promise<OmpHistorySession[]> {
-  const sessionsRoot = path.join(agentRoot(), "sessions");
-  const preferred = path.join(sessionsRoot, encodeSessionDirName(cwd));
-  const dirs = new Set<string>([preferred]);
-
-  // Also scan sibling dirs in case encoding differs; filter by session cwd.
-  try {
-    const entries = await fs.promises.readdir(sessionsRoot, { withFileTypes: true });
-    for (const entry of entries) {
-      if (entry.isDirectory()) {
-        dirs.add(path.join(sessionsRoot, entry.name));
-      }
-    }
-  } catch {
-    // no session root yet
-  }
-
-  const files: string[] = [];
-  for (const dir of dirs) {
-    files.push(...(await listJsonlFiles(dir)));
-  }
-
-  const metas = await Promise.all(
-    files.map(async (filePath) => {
-      const meta = await readSessionMeta(filePath);
-      if (!meta) {
-        return undefined;
-      }
-      if (meta.cwd && !sameCwd(meta.cwd, cwd)) {
-        return undefined;
-      }
-      // Prefer exact-dir matches when cwd is missing from older files.
-      if (!meta.cwd && path.dirname(filePath) !== preferred) {
-        return undefined;
-      }
-      return { ...meta, filePath } satisfies OmpHistorySession;
-    }),
-  );
-
-  const results: OmpHistorySession[] = [];
+export async function listOmpSessions(executable: string, cwd: string, scope?: CliScope): Promise<OmpHistorySession[]> {
+  const { stdout } = await runOmpCli(executable, ["__complete", "sessions"], cwd, undefined, scope);
+  const rows: OmpHistorySession[] = [];
   const seen = new Set<string>();
-  for (const entry of metas) {
-    if (!entry || seen.has(entry.id)) {
-      continue;
-    }
-    seen.add(entry.id);
-    results.push(entry);
+  for (const line of stdout.split(/\r?\n/)) {
+    const tab = line.indexOf("\t");
+    if (tab < 0) continue;
+    const id = line.slice(0, tab);
+    if (!isFullSessionId(id) || seen.has(id)) continue;
+    seen.add(id);
+    rows.push({ id, title: line.slice(tab + 1).trim() || id });
   }
-
-  results.sort((a, b) => b.updatedAt - a.updatedAt);
-  return results;
+  return rows;
 }
 
-export function formatSessionWhen(ts: number): string {
-  if (!Number.isFinite(ts) || ts <= 0) {
-    return "";
+/** The share resolver accepts a filename suffix even when its journal header has a
+ * different ID. Never give it a lookup key a second time: pin and validate the
+ * exact file identified by render (same native resolveResumableSession).
+ * Native saved-share consumes the journal/header only, not the HTML export sidecars. */
+export async function withVerifiedSessionSnapshot<T>(
+  executable: string, cwd: string, id: string, scope: CliScope, consume: (snapshot: string) => Promise<T>,
+): Promise<T> {
+  if (!isFullSessionId(id) || !(await listOmpSessions(executable,cwd,scope)).some(row=>row.id === id)) {
+    throw new Error("Unverified OMP session identity");
   }
-  const delta = Date.now() - ts;
-  const minute = 60_000;
-  const hour = 60 * minute;
-  const day = 24 * hour;
-  if (delta < minute) {
-    return "just now";
-  }
-  if (delta < hour) {
-    const n = Math.floor(delta / minute);
-    return `${n}m ago`;
-  }
-  if (delta < day) {
-    const n = Math.floor(delta / hour);
-    return `${n}h ago`;
-  }
-  if (delta < 7 * day) {
-    const n = Math.floor(delta / day);
-    return `${n}d ago`;
-  }
-  return new Date(ts).toLocaleString(undefined, {
-    month: "short",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
+  const {stderr} = await runOmpCli(executable, ["render", id, "--quiet", "--timing"], cwd, undefined, scope);
+  // v19.4.7's timing report, not transcript text. Reject ambiguous lines and relative filenames.
+  const headers = [...stderr.matchAll(/^session  ([^\r\n]+\.jsonl)\r?$/gm)];
+  const source = headers.length === 1 ? headers[0][1] : "";
+  return withSelectedSessionSnapshot(source, (snapshot, header) => {
+    if (header.id !== id || header.cwd !== cwd) throw new Error("OMP session header does not match");
+    return consume(snapshot);
   });
+}
+
+/** Pin a user-selected file, never an ID-prefix resolution. Keep the snapshot
+ * private through confirmation and upload; do not expose its contents in errors. */
+export async function withSelectedSessionSnapshot<T>(
+  source: string, consume: (snapshot: string, header: {id: string; cwd: string}) => Promise<T>,
+): Promise<T> {
+  if (!isAbsolute(source) || !source.endsWith(".jsonl")) throw new Error("No verified OMP source path");
+  const before = await lstat(source, {bigint:true});
+  if (!before.isFile() || before.size === 0n) throw new Error("OMP source is not a regular session file");
+  const dir = await mkdtemp(join(tmpdir(), "omp-private-session-"));
+  try {
+    const snapshot = join(dir, "session.jsonl");
+    await copyFile(source, snapshot, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE);
+    await chmod(snapshot, 0o600);
+    const after = await lstat(source, {bigint:true});
+    if (before.ino !== after.ino || before.dev !== after.dev || before.ctimeNs !== after.ctimeNs || before.size !== after.size) {
+      throw new Error("OMP session changed during snapshot");
+    }
+    const file = await open(snapshot, "r");
+    let identity: {id:string; cwd:string};
+    try {
+      const {buffer,bytesRead} = await file.read(Buffer.alloc(64 * 1024),0,64 * 1024,0);
+      const end = buffer.subarray(0,bytesRead).indexOf(10);
+      if (end < 0) throw new Error("Missing OMP header");
+      let header: unknown;
+      try { header = JSON.parse(buffer.toString("utf8",0,end)); }
+      catch { throw new Error("Invalid OMP session header"); }
+      if (!header || typeof header !== "object" || !("type" in header) || header.type !== "session" ||
+        !("id" in header) || typeof header.id !== "string" || !isFullSessionId(header.id) ||
+        !("cwd" in header) || typeof header.cwd !== "string" || !isAbsolute(header.cwd)) {
+        throw new Error("Invalid OMP session identity");
+      }
+      identity = {id:header.id, cwd:header.cwd};
+    } finally { await file.close(); }
+    return await consume(snapshot,identity);
+  } finally { await rm(dir, {recursive:true, force:true}); }
 }

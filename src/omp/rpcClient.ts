@@ -1,6 +1,7 @@
 import { type ChildProcessWithoutNullStreams, spawn } from "child_process";
 import { EventEmitter } from "events";
-import * as readline from "readline";
+import { randomUUID } from "node:crypto";
+import { RpcFrames } from "./rpcFrames";
 import type { AssistantMessageEvent, OmpClientOptions, OmpRpcEvent } from "./types";
 
 export interface OmpRpcClientEvents {
@@ -10,7 +11,7 @@ export interface OmpRpcClientEvents {
   thinkingLevelChanged: [string];
   commandOutput: [string];
   stderr: [string];
-  exit: [number | null];
+  exit: [number | null, Error?];
   error: [Error];
 }
 
@@ -21,12 +22,89 @@ interface PendingRequest {
   timer: ReturnType<typeof setTimeout>;
 }
 
+// These tokens change launch kind or select a different session/workspace. The tab,
+// not free-form extraArgs, owns them. Native --profile/--config remain configurable.
+const managedFlags: Record<string, true> = {
+  "--": true, "--mode": true, "--cwd": true, "--alias": true, "--resume": true, "-r": true,
+  "--restore": true, "--session": true, "--session-id": true, "--session-dir": true, "--continue": true,
+  "-c": true, "--fork": true, "--from-claude": true, "--from-codex": true, "--no-session": true,
+  "--goal": true, "--print": true, "-p": true, "--export": true, "--no-ui": true,
+  "--help": true, "-h": true, "--version": true, "-v": true,
+  "--approval-mode": true, "--auto-approve": true, "--yolo": true, "-y": true,
+};
+
+// v19.4.7 launch string/list setters (managed selectors excluded). Unknown extension
+// options may be booleans: a separate unclassified value could become an initial prompt.
+const valueFlags = new Set(
+  ("--provider --model --smol --slow --plan --preset --prewalk-into --plan-yolo-into --api-key " +
+   "--system-prompt --system-prompt-template --append-system-prompt --agent-name --provider-session-id " +
+   "--prompt-cache-key --config --add-dir --hook --skill --extension -e --trusted-extension --plugin-dir " +
+   "--max-time --warn-cost --max-cost --service-tier --spinner-interval --max-fps --motion --prepaint " +
+   "--models --tools --thinking --skills --only-mcp --profile").split(" "),
+);
+
+function appendLaunchOptions(argv: string[], extra: readonly string[]): void {
+  for (let i = 0; i < extra.length; i++) {
+    const token = extra[i];
+    if (!token.startsWith("-") || token === "-") {
+      throw new Error("Positional commands, files and prompts are not permitted in extraArgs; use --option=value for extension options");
+    }
+    const equals = token.startsWith("--") ? token.indexOf("=") : -1;
+    const flag = equals === -1 ? token : token.slice(0, equals);
+    if (Object.hasOwn(managedFlags, flag)) throw new Error(`${flag} cannot be used in extraArgs for a managed OMP session`);
+    const next = extra[i + 1];
+    if (equals >= 0 || !valueFlags.has(flag) || (flag === "--plan" && (next === undefined || next.startsWith("-")))) {
+      argv.push(token);
+      continue;
+    }
+    const value = extra[++i];
+    if (value === undefined || ((flag === "--profile" || flag === "--preset") && (!value || value.startsWith("-")))) {
+      throw new Error(`Missing or invalid value for ${flag} in extraArgs`);
+    }
+    // Keep even flag-looking literals attached to the option across OMP's bootstrap
+    // and extension-aware reparse. If shadowed by a boolean, an inline value is dropped,
+    // never reinterpreted as another flag or a message.
+    argv.push(`${flag === "-e" ? "--extension" : flag}=${value}`);
+  }
+}
+
+function result<T>(response: OmpRpcEvent): T {
+  if (response.success !== true) {
+    throw Object.assign(new Error(String(response.error ?? `${response.command} failed`)), { code: response.code });
+  }
+  return response.data as T;
+}
+
+interface QueuedWrite {
+  line: string;
+  bytes: number;
+  requestId?: string;
+  next?: QueuedWrite;
+}
+
+export interface MessagesPage {
+  messages: unknown[];
+  totalMessages: number;
+  nextCursor?: string;
+}
+
 export class OmpRpcClient extends EventEmitter {
   private proc: ChildProcessWithoutNullStreams | undefined;
-  private started = false;
+  private starting?: Promise<void>;
+  private closed?: Promise<void>;
+  private finishClose?: (code: number | null) => void;
+  private closing = false;
+  private failure?: Error;
+  private startupStderr = "";
   private ready = false;
-  private nextRequestId = 1;
-  private readonly pending = new Map<number, PendingRequest>();
+  private readonly pending = new Map<string, PendingRequest>();
+  private readonly frames = new RpcFrames();
+  private blocked = false;
+  private head?: QueuedWrite;
+  private tail?: QueuedWrite;
+  private queuedBytes = 0;
+  readyInfo?: OmpRpcEvent;
+  deltaProjection = false;
 
   constructor(private readonly options: OmpClientOptions) {
     super();
@@ -37,16 +115,21 @@ export class OmpRpcClient extends EventEmitter {
   }
 
   get isRunning(): boolean {
-    return Boolean(this.proc && !this.proc.killed);
+    return Boolean(this.proc && !this.closing);
   }
 
-  async start(): Promise<void> {
-    if (this.started) {
-      return;
-    }
-    this.started = true;
+  start(): Promise<void> {
+    if (this.closing) return Promise.reject(new Error("OMP RPC client has closed"));
+    return this.starting ??= this.launch().catch(async (err: Error) => {
+      await this.dispose();
+      throw err;
+    });
+  }
 
-    const args = ["--mode", "rpc", "--cwd", this.options.cwd];
+  private async launch(): Promise<void> {
+    if (this.options.workspaceTrusted !== true) throw new Error("OMP cannot start in an untrusted workspace");
+    const args = ["launch", "--mode", "rpc-ui", "--cwd", this.options.cwd];
+    if (this.options.profile) args.push("--profile", this.options.profile);
     if (this.options.model) {
       args.push("--model", this.options.model);
     }
@@ -59,103 +142,140 @@ export class OmpRpcClient extends EventEmitter {
     if (this.options.autoApprove) {
       args.push("--auto-approve");
     }
-    if (this.options.resumeSessionId) {
+    if (this.options.forkSessionId) {
+      const { freshSessionId, resumeSessionId, continueLastSession, forkSessionId } = this.options;
+      if (!freshSessionId || freshSessionId === forkSessionId || resumeSessionId || continueLastSession) {
+        throw new Error("Fork requires a distinct fresh session ID and cannot be combined with resume or continue");
+      }
+      args.push("--fork", forkSessionId, "--session-id", freshSessionId);
+    } else if (this.options.resumeSessionId) {
       args.push("--resume", this.options.resumeSessionId);
+    } else if (this.options.freshSessionId) {
+      args.push("--session-id", this.options.freshSessionId);
     } else if (this.options.continueLastSession) {
       args.push("--continue");
     }
-    if (this.options.titleExtensionPath) {
-      args.push("--extension", this.options.titleExtensionPath);
-    }
-    if (this.options.extraArgs?.length) {
-      args.push(...this.options.extraArgs);
-    }
+    if (this.options.extraArgs) appendLaunchOptions(args, this.options.extraArgs);
 
-    // Opt into omp setTitle / title UI events so the chat host can show
-    // agent-generated session names on tabs. Generation itself is restored by
-    // the optional title extension above (RPC disables it by default).
+    // OMP pushes session and extension title changes only when the host opts in.
     const env = {
       ...process.env,
-      PI_RPC_EMIT_TITLE: process.env.PI_RPC_EMIT_TITLE || "1",
+      PI_RPC_EMIT_TITLE: "1",
     };
 
-    this.proc = spawn(this.options.ompPath, args, {
+    const proc = this.proc = spawn(this.options.ompPath, args, {
       cwd: this.options.cwd,
       env,
       stdio: ["pipe", "pipe", "pipe"],
     });
 
-    this.proc.on("error", (err) => {
-      this.emit("error", err);
+    this.closed = new Promise<void>((resolve) => {
+      // 'exit' alone does not mean all stdout reached us. 'close' follows stdio closure.
+      this.finishClose = (code) => {
+        if (!this.proc) return;
+        this.ready = false;
+        this.closing = true;
+        this.proc = undefined;
+        this.clearWrites();
+        this.rejectPending(this.failure ?? new Error(`OMP RPC process closed (code ${code ?? "null"})`));
+        this.finishClose = undefined;
+        this.emit("exit", code, this.failure);
+        resolve();
+      };
+      proc.once("close", this.finishClose);
     });
-
-    this.proc.on("exit", (code) => {
-      this.ready = false;
-      for (const [id, pending] of this.pending) {
-        clearTimeout(pending.timer);
-        pending.reject(new Error(`omp exited (code ${code ?? "null"})`));
-        this.pending.delete(id);
-      }
-      this.emit("exit", code);
-    });
-
-    const rl = readline.createInterface({ input: this.proc.stdout });
-    rl.on("line", (line) => {
-      const trimmed = line.trim();
-      if (!trimmed) {
-        return;
-      }
-      let event: OmpRpcEvent;
+    proc.once("error", err => this.fail(err));
+    proc.once("exit", () => { void this.dispose(); }); // Drain remaining output; stop admitting writes.
+    proc.stdin.on("error", err => this.fail(err));
+    proc.stdin.on("drain", () => this.flush());
+    proc.stdout.on("error", err => this.fail(err));
+    proc.stdout.on("data", (bytes: Buffer) => {
+      if (this.failure) return; // Still drain the pipe, never publish anything after corruption.
       try {
-        event = JSON.parse(trimmed) as OmpRpcEvent;
-      } catch {
-        this.emit("stderr", `Non-JSON stdout: ${trimmed.slice(0, 200)}`);
-        return;
+        for (const frame of this.frames.push(bytes)) this.onFrame(frame);
+      } catch (err) {
+        this.fail(err instanceof Error ? err : new Error(String(err)));
       }
-
-      if (event.type === "ready") {
-        this.ready = true;
-        this.emit("ready");
-      }
-
-      if (event.type === "response") {
-        this.resolveResponse(event);
-      }
-
-      if (event.type === "message_update") {
-        const assistantEvent =
-          (event.assistantMessageEvent as AssistantMessageEvent | undefined) ??
-          (event.event as AssistantMessageEvent | undefined);
-        if (assistantEvent) {
-          this.emit("messageUpdate", assistantEvent);
-        }
-      }
-
-      if (event.type === "thinking_level_changed" && typeof event.thinkingLevel === "string") {
-        this.emit("thinkingLevelChanged", event.thinkingLevel);
-      }
-
-      if (event.type === "command_output" && typeof event.text === "string") {
-        this.emit("commandOutput", event.text);
-      }
-
-      this.emit("event", event);
     });
-    this.proc.stderr.setEncoding("utf8");
-    this.proc.stderr.on("data", (chunk: string) => {
+    proc.stdout.once("end", () => {
+      try {
+        this.frames.finish();
+        if (!this.closing && this.readyInfo) {
+          this.fail(new Error("OMP stdout closed unexpectedly; responses are no longer observable"));
+        } else {
+          // No further response can arrive. For a pre-handshake refusal retain stderr
+          // through child close instead of replacing the native reason with a generic EOF.
+          this.clearWrites();
+          this.rejectPending(this.failure ?? new Error("OMP stdout closed"));
+          if (this.closing && proc.stdin.writable) proc.stdin.end();
+          void this.dispose();
+        }
+      } catch (err) {
+        this.fail(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+    proc.stderr.setEncoding("utf8");
+    proc.stderr.on("data", (chunk: string) => {
+      if (!this.ready) this.startupStderr = (this.startupStderr + chunk).slice(-4096);
       const text = chunk.trim();
       if (text) {
         this.emit("stderr", text);
       }
     });
 
-    await this.waitForReady(20_000);
+    await this.waitForWireReady(20_000);
+    // Extension startup can ask for UI before it accepts negotiation. onFrame delivers
+    // those requests immediately, and send() permits answers while start() is pending.
+    result(await this.exchange({ type: "negotiate_protocol", protocolVersion: 2 }, 120_000));
+    if (!this.frames.negotiated) throw new Error("OMP protocol v2 negotiation failed");
+    result(await this.exchange({ type: "set_event_filter", events: null, messageUpdates: "delta" }, 10_000));
+    if (this.closing) throw this.failure ?? new Error("OMP closed during startup");
+    this.ready = true;
+    this.startupStderr = "";
+    this.emit("ready");
   }
 
-  private waitForReady(timeoutMs: number): Promise<void> {
-    if (this.ready) {
-      return Promise.resolve();
+  private onFrame(event: OmpRpcEvent): void {
+    // No host tools or URI schemes are registered. Complete native waiters
+    // privately; never interpret names, URLs, arguments or write contents.
+    if (event.type === "host_tool_cancel" || event.type === "host_uri_cancel") return;
+    if (event.type === "host_tool_call" || event.type === "host_uri_request") {
+      if (this.closing) return; // Native stdin EOF already cancels pending host requests.
+      const id = event.id;
+      if (typeof id !== "string" || !id) throw new Error("OMP host request has no correlation ID");
+      if (event.type === "host_tool_call") {
+        this.write({ type: "host_tool_result", id, isError: true,
+          result: { content: [{ type: "text", text: "Host tool is not registered" }] } });
+      } else {
+        this.write({ type: "host_uri_result", id, isError: true, error: "Host URI scheme is not registered" });
+      }
+      return;
     }
+    if (event.type === "ready") {
+      if (this.readyInfo) throw new Error("Duplicate OMP ready frame");
+      this.readyInfo = event;
+      if (!Array.isArray(event.supportedProtocolVersions) || !event.supportedProtocolVersions.includes(2)) {
+        throw new Error("This OMP binary does not advertise RPC protocol v2");
+      }
+      this.frames.configure(event);
+      this.emit("wireReady");
+    } else if (event.type === "rpc_frame_error") {
+      this.emit("event", event);
+      throw new Error(`OMP lost ${event.originalType ?? "an event"}; transcript incomplete: ${event.error ?? "frame delivery failed"}`);
+    } else if (event.type === "response") {
+      this.resolveResponse(event);
+    } else if (event.type === "message_update") {
+      const update = event.assistantMessageEvent ?? event.event;
+      if (update) this.emit("messageUpdate", update as AssistantMessageEvent);
+    } else if (event.type === "thinking_level_changed" && typeof event.thinkingLevel === "string") {
+      this.emit("thinkingLevelChanged", event.thinkingLevel);
+    } else if (event.type === "command_output" && typeof event.text === "string") {
+      this.emit("commandOutput", event.text);
+    }
+    this.emit("event", event);
+  }
+
+  private waitForWireReady(timeoutMs: number): Promise<void> {
     return new Promise((resolve, reject) => {
       const onReady = () => {
         cleanup();
@@ -167,7 +287,8 @@ export class OmpRpcClient extends EventEmitter {
       };
       const onExit = (code: number | null) => {
         cleanup();
-        reject(new Error(`omp exited before ready (code ${code ?? "null"})`));
+        const reason = this.startupStderr.trim();
+        reject(new Error(`OMP exited before ready (code ${code ?? "null"})${reason ? `: ${reason}` : ""}`));
       };
       const timer = setTimeout(() => {
         cleanup();
@@ -176,61 +297,104 @@ export class OmpRpcClient extends EventEmitter {
 
       const cleanup = () => {
         clearTimeout(timer);
-        this.off("ready", onReady);
+        this.off("wireReady", onReady);
         this.off("error", onError);
         this.off("exit", onExit);
       };
 
-      this.on("ready", onReady);
+      this.on("wireReady", onReady);
       this.on("error", onError);
       this.on("exit", onExit);
     });
   }
 
   send(command: Record<string, unknown>): void {
-    if (!this.proc?.stdin.writable) {
-      throw new Error("omp RPC process is not running");
+    if (!this.ready && !(this.readyInfo && command.type === "extension_ui_response")) {
+      throw this.failure ?? new Error("OMP RPC session is not ready");
     }
-    this.proc.stdin.write(`${JSON.stringify(command)}\n`);
+    this.write(command);
   }
 
-  /**
-   * omp sometimes omits `id` on error responses (e.g. transport-limit /
-   * unknown-command). Fall back to matching the oldest pending request with
-   * the same command name so callers fail fast instead of timing out.
-   */
-  private resolveResponse(event: OmpRpcEvent): void {
-    if (event.id != null) {
-      const id = Number(event.id);
-      const pending = this.pending.get(id);
-      if (pending) {
-        clearTimeout(pending.timer);
-        this.pending.delete(id);
-        pending.resolve(event);
-        return;
-      }
+  private write(command: Record<string, unknown>, requestId?: string): void {
+    const stdin = this.proc?.stdin;
+    if (this.closing || !stdin?.writable) throw this.failure ?? new Error("OMP RPC process is not running");
+    const line = `${JSON.stringify(command)}\n`;
+    const bytes = Buffer.byteLength(line);
+    if (bytes - 1 > this.frames.logical) throw new Error("OMP input exceeds the logical frame limit");
+    if (!this.blocked) {
+      this.blocked = !stdin.write(line);
+      return;
     }
+    if (this.queuedBytes + bytes > this.frames.logical) throw new Error("OMP input queue is full");
+    const node: QueuedWrite = { line, bytes, requestId };
+    if (this.tail) this.tail.next = node;
+    else this.head = node;
+    this.tail = node;
+    this.queuedBytes += bytes;
+  }
 
-    const command = typeof event.command === "string" ? event.command : undefined;
-    if (!command) {
-      return;
+  private flush(): void {
+    const stdin = this.proc?.stdin;
+    if (!stdin?.writable || this.failure) return;
+    this.blocked = false;
+    while (this.head && !this.blocked) {
+      const node = this.head;
+      this.head = node.next;
+      if (!this.head) this.tail = undefined;
+      this.queuedBytes -= node.bytes;
+      // If this command expired before entering the pipe, don't execute it later.
+      if (!node.requestId || this.pending.has(node.requestId)) this.blocked = !stdin.write(node.line);
     }
-    for (const [id, pending] of this.pending) {
-      if (pending.command !== command) {
-        continue;
-      }
-      clearTimeout(pending.timer);
-      this.pending.delete(id);
-      pending.resolve(event);
-      return;
+    if (this.closing && !this.head) stdin.end();
+  }
+
+  private clearWrites(): void {
+    this.head = this.tail = undefined;
+    this.queuedBytes = 0;
+  }
+
+  private rejectPending(err: Error): void {
+    for (const request of this.pending.values()) {
+      clearTimeout(request.timer);
+      request.reject(err);
     }
+    this.pending.clear();
+  }
+
+  private fail(err: Error): void {
+    if (this.failure) return;
+    this.failure = err;
+    this.clearWrites();
+    this.rejectPending(err);
+    if (this.closing && this.proc?.stdin.writable) this.proc.stdin.end();
+    void this.dispose();
+    if (this.listenerCount("error")) this.emit("error", err);
+  }
+
+  private resolveResponse(event: OmpRpcEvent): void {
+    if (typeof event.id !== "string") return;
+    const pending = this.pending.get(event.id);
+    if (!pending || pending.command !== event.command) return;
+    clearTimeout(pending.timer);
+    this.pending.delete(event.id);
+    // The following frame can be in the same read. Don't wait for a promise continuation
+    // before switching decoders or projection mode.
+    const data = event.data as Record<string, unknown> | null | undefined;
+    if (event.success === true && event.command === "negotiate_protocol" && data?.protocolVersion === 2) {
+      this.frames.negotiated = true;
+    } else if (event.success === true && event.command === "set_event_filter") {
+      this.deltaProjection = data?.messageUpdates === "delta";
+    }
+    pending.resolve(event);
   }
 
   request(command: Record<string, unknown>, timeoutMs = 10_000): Promise<OmpRpcEvent> {
-    if (!this.proc?.stdin.writable) {
-      return Promise.reject(new Error("omp RPC process is not running"));
-    }
-    const id = this.nextRequestId++;
+    if (!this.ready) return Promise.reject(this.failure ?? new Error("OMP RPC session is not ready"));
+    return this.exchange(command, timeoutMs);
+  }
+
+  private exchange(command: Record<string, unknown>, timeoutMs: number): Promise<OmpRpcEvent> {
+    const id = randomUUID();
     const commandName = String(command.type ?? "unknown");
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -239,7 +403,7 @@ export class OmpRpcClient extends EventEmitter {
       }, timeoutMs);
       this.pending.set(id, { command: commandName, resolve, reject, timer });
       try {
-        this.send({ ...command, id });
+        this.write({ ...command, id }, id);
       } catch (err) {
         clearTimeout(timer);
         this.pending.delete(id);
@@ -248,154 +412,71 @@ export class OmpRpcClient extends EventEmitter {
     });
   }
 
-  async getState(): Promise<Record<string, unknown>> {
-    const response = await this.request({ type: "get_state" });
-    if (response.success === false) {
-      throw new Error(String(response.error ?? "get_state failed"));
-    }
-    return (response.data as Record<string, unknown>) ?? {};
+  async call<T>(command: Record<string, unknown>, timeoutMs?: number): Promise<T> {
+    return result<T>(await this.request(command, timeoutMs));
   }
 
-  /**
-   * Prefer paged history when omp supports it; otherwise use monolithic
-   * get_messages. Large sessions on older omp can still exceed the 1 MiB
-   * frame limit — callers should fall back to reading sessionFile.
-   */
-  async getMessages(): Promise<unknown[]> {
-    const paged = await this.request({ type: "get_messages_page", limit: 64 }, 30_000);
-    if (paged.success !== false) {
-      const all: unknown[] = [];
-      let data = (paged.data as Record<string, unknown> | undefined) ?? {};
-      let messages = Array.isArray(data.messages) ? data.messages : [];
-      all.push(...messages);
-      let cursor = data.nextCursor;
-      while (typeof cursor === "string" && cursor) {
-        const next = await this.request({ type: "get_messages_page", cursor, limit: 64 }, 30_000);
-        if (next.success === false) {
-          throw new Error(String(next.error ?? "get_messages_page failed"));
-        }
-        data = (next.data as Record<string, unknown> | undefined) ?? {};
-        messages = Array.isArray(data.messages) ? data.messages : [];
-        all.push(...messages);
-        cursor = data.nextCursor;
-      }
-      return all;
-    }
-
-    const pageError = String(paged.error ?? "get_messages_page failed");
-    if (!/unknown command/i.test(pageError)) {
-      throw new Error(pageError);
-    }
-
-    const response = await this.request({ type: "get_messages" }, 30_000);
-    if (response.success === false) {
-      throw new Error(String(response.error ?? "get_messages failed"));
-    }
-    const data = (response.data as Record<string, unknown> | undefined) ?? {};
-    return Array.isArray(data.messages) ? data.messages : [];
+  getState(): Promise<Record<string, unknown>> {
+    return this.call({ type: "get_state" });
   }
 
-  prompt(message: string): void {
-    this.send({ type: "prompt", message });
+  getMessagesPage(cursor?: string, limit = 64): Promise<MessagesPage> {
+    return this.call({ type: "get_messages_page", cursor, limit }, 30_000);
   }
 
-  /** Answer an omp `extension_ui_request` (confirm / select / input / editor). */
-  respondExtensionUi(
-    id: string,
-    response: { confirmed: boolean } | { value: string } | { cancelled: true; timedOut?: boolean },
-  ): void {
-    this.send({ type: "extension_ui_response", id, ...response });
-  }
-  async setModel(provider: string, modelId: string): Promise<Record<string, unknown>> {
-    const res = await this.request({ type: "set_model", provider, modelId });
-    if (res.success === false) {
-      throw new Error(String(res.error ?? "set_model failed"));
-    }
-    return (res.data as Record<string, unknown>) ?? {};
+  setModel(provider: string, modelId: string): Promise<Record<string, unknown>> {
+    return this.call({ type: "set_model", provider, modelId });
   }
 
   async getAvailableModels(): Promise<unknown[]> {
-    const res = await this.request({ type: "get_available_models" });
-    if (res.success === false) {
-      throw new Error(String(res.error ?? "get_available_models failed"));
-    }
-    const data = (res.data as Record<string, unknown> | undefined) ?? {};
-    return Array.isArray(data.models) ? data.models : [];
+    return (await this.call<{ models: unknown[] }>({ type: "get_available_models" })).models;
   }
 
-  async setThinkingLevel(level: string): Promise<void> {
-    const res = await this.request({ type: "set_thinking_level", level });
-    if (res.success === false) {
-      throw new Error(String(res.error ?? "set_thinking_level failed"));
-    }
+  setThinkingLevel(level: string): Promise<void> {
+    return this.call({ type: "set_thinking_level", level });
   }
 
   async cycleThinkingLevel(): Promise<string | null> {
-    const res = await this.request({ type: "cycle_thinking_level" });
-    if (res.success === false) {
-      throw new Error(String(res.error ?? "cycle_thinking_level failed"));
-    }
-    const data = res.data as { level?: string } | string | null;
+    const data = await this.call<{ level?: string } | string | null>({ type: "cycle_thinking_level" });
     return typeof data === "string" ? data : (data?.level ?? null);
   }
-  async exportHtml(): Promise<{ path: string }> {
-    const res = await this.request({ type: "export_html" });
-    if (res.success === false) {
-      throw new Error(String(res.error ?? "export_html failed"));
-    }
-    const data = (res.data as Record<string, unknown> | undefined) ?? {};
-    return { path: String(data.path ?? "") };
+  exportHtml(): Promise<{ path: string }> {
+    return this.call({ type: "export_html" });
   }
 
-  async getSessionStats(): Promise<Record<string, unknown>> {
-    const res = await this.request({ type: "get_session_stats" });
-    if (res.success === false) {
-      throw new Error(String(res.error ?? "get_session_stats failed"));
-    }
-    return (res.data as Record<string, unknown>) ?? {};
+  getSessionStats(): Promise<Record<string, unknown>> {
+    return this.call({ type: "get_session_stats" });
   }
 
-  async compact(): Promise<Record<string, unknown>> {
-    const res = await this.request({ type: "compact" });
-    if (res.success === false) {
-      throw new Error(String(res.error ?? "compact failed"));
-    }
-    return (res.data as Record<string, unknown>) ?? {};
+  compact(): Promise<Record<string, unknown>> {
+    return this.call({ type: "compact" });
   }
 
-
-  abort(): void {
-    try {
-      this.send({ type: "abort" });
-    } catch {
-      // ignore if process already gone
-    }
-  }
-
-  async dispose(): Promise<void> {
-    if (!this.proc) {
-      return;
-    }
-    try {
-      this.send({ type: "shutdown" });
-    } catch {
-      // ignore
-    }
-    const proc = this.proc;
-    this.proc = undefined;
+  async dispose(graceMs = 30_000): Promise<void> {
+    if (this.closing) return this.closed;
+    this.closing = true;
     this.ready = false;
-
-    await new Promise<void>((resolve) => {
-      const timer = setTimeout(() => {
-        if (!proc.killed) {
-          proc.kill("SIGTERM");
-        }
-        resolve();
-      }, 800);
-      proc.once("exit", () => {
-        clearTimeout(timer);
-        resolve();
-      });
-    });
+    const proc = this.proc;
+    if (!proc) return;
+    // EOF is the RPC shutdown signal. Don't destroy stdout: accepted commands and
+    // session disposal may still deliver replies, notices and durable session IDs.
+    if (!this.head) proc.stdin.end();
+    const term = setTimeout(() => proc.kill("SIGTERM"), graceMs);
+    const kill = setTimeout(() => {
+      proc.kill("SIGKILL");
+      // A surviving descendant can hold an inherited writer open indefinitely,
+      // even after the direct child exited. Release our handles and settle locally.
+      proc.stdin.destroy();
+      proc.stdout.destroy();
+      proc.stderr.destroy();
+      this.failure ??= new Error("OMP output did not close before the shutdown deadline");
+      this.finishClose?.(proc.exitCode);
+    }, graceMs + 1_000);
+    try {
+      await this.closed;
+    } finally {
+      clearTimeout(term);
+      clearTimeout(kill);
+    }
   }
 }

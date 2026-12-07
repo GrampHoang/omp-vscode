@@ -1,8 +1,6 @@
 import * as vscode from "vscode";
 import { ChatViewProvider } from "./chat/chatViewProvider";
-import { disposeErrorLog, initErrorLog, logError, showErrorLog } from "./omp/errorLog";
-import { invalidateOmpModelCache, preloadOmpModels } from "./omp/modelCatalog";
-import { setTitleExtensionRoot } from "./omp/sessionManager";
+import { disposeErrorLog, initErrorLog, showErrorLog } from "./omp/errorLog";
 import { type OpenSessionsState, TabManager } from "./omp/tabManager";
 import { terminalCapture } from "./omp/terminalCapture";
 import { disposeToolFileLog, showToolFileLog } from "./omp/toolFileLog";
@@ -14,24 +12,29 @@ function workspaceCwd(): string {
 
 const OPEN_SESSIONS_KEY = "ompChatExtend.openSessions";
 const LEGACY_LAST_SESSION_KEY = "ompChatExtend.lastSessionId";
+let stopSessions: (() => Promise<void>) | undefined;
 
 function readOpenSessions(context: vscode.ExtensionContext): OpenSessionsState | undefined {
   const saved = context.workspaceState.get<OpenSessionsState>(OPEN_SESSIONS_KEY);
   const rawIds = saved?.sessionIds ?? [];
   const sessionIds: string[] = [];
   const titles: string[] = [];
+  const cwds: string[] = [];
+  const pendingFiles: (string | null)[] = [];
   for (let i = 0; i < rawIds.length; i += 1) {
-    const id = rawIds[i]?.trim();
-    if (!id) {
-      continue;
-    }
-    sessionIds.push(id);
+    const id = rawIds[i];
+    if (typeof id !== "string") continue;
+    sessionIds.push(id.trim());
     titles.push(saved?.titles?.[i]?.trim() || "New chat");
+    cwds.push(saved?.cwds?.[i] || workspaceCwd());
+    pendingFiles.push(saved?.pendingFiles?.[i] ?? null);
   }
   if (sessionIds.length > 0) {
     return {
       sessionIds,
       titles,
+      cwds,
+      pendingFiles,
       activeIndex: Math.min(Math.max(saved?.activeIndex ?? 0, 0), sessionIds.length - 1),
     };
   }
@@ -46,7 +49,6 @@ function readOpenSessions(context: vscode.ExtensionContext): OpenSessionsState |
 
 export function activate(context: vscode.ExtensionContext): void {
   initErrorLog(context);
-  setTitleExtensionRoot(context.extensionPath);
   terminalCapture.start();
   context.subscriptions.push(terminalCapture);
 
@@ -61,6 +63,8 @@ export function activate(context: vscode.ExtensionContext): void {
     },
   };
   const sessions = new TabManager(workspaceCwd, openSessionsStore);
+  let stopping: Promise<void> | undefined;
+  stopSessions = () => stopping ??= sessions.dispose();
   const provider = new ChatViewProvider(
     context.extensionUri,
     sessions,
@@ -79,6 +83,14 @@ export function activate(context: vscode.ExtensionContext): void {
       await vscode.commands.executeCommand("ompChatExtend.sidebar.focus");
     }),
   );
+  for (const [command, run] of [
+    ["operatorActions", () => provider.operatorActions()],
+    ["sessionActions", () => provider.sessionActions()],
+    ["sessionHistory", () => provider.historyActions()],
+    ["voice", () => provider.voiceActions()],
+  ] as const) {
+    context.subscriptions.push(vscode.commands.registerCommand(`ompChatExtend.${command}`, run));
+  }
 
   context.subscriptions.push(
     vscode.commands.registerCommand("ompChatExtend.showToolLog", () => {
@@ -164,93 +176,21 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
   );
 
-  context.subscriptions.push(
-    vscode.commands.registerCommand("ompChatExtend.sendSelection", async () => {
-      const editor = vscode.window.activeTextEditor;
-      if (!editor || editor.selection.isEmpty) {
-        vscode.window.showInformationMessage("Select some code first.");
-        return;
-      }
-      const selection = editor.document.getText(editor.selection);
-      const rel = vscode.workspace.asRelativePath(editor.document.uri);
-      const language = editor.document.languageId;
-      sessions.addAttachment({
-        kind: "selection",
-        label: `${rel} (selection)`,
-        path: rel,
-        language,
-        content: selection,
-      });
-      await vscode.commands.executeCommand("ompChatExtend.sidebar.focus");
-      provider.revealAttachments();
-    }),
-  );
-
-  context.subscriptions.push(
-    vscode.commands.registerCommand("ompChatExtend.attachCurrentFile", async () => {
-      const editor = vscode.window.activeTextEditor;
-      if (!editor) {
-        vscode.window.showInformationMessage("Open a file first.");
-        return;
-      }
-      const fileUri = editor.document.uri;
-      const rel = vscode.workspace.asRelativePath(fileUri);
-      if (fileUri.scheme === "file") {
-        sessions.addAttachment({
-          kind: "file",
-          label: rel,
-          path: rel,
-          fsPath: fileUri.fsPath,
-          language: editor.document.languageId,
-        });
-      } else {
-        sessions.addAttachment({
-          kind: "text",
-          label: rel,
-          path: rel,
-          language: editor.document.languageId,
-          content: editor.document.getText(),
-        });
-      }
-      await vscode.commands.executeCommand("ompChatExtend.sidebar.focus");
-      provider.revealAttachments();
-    }),
-  );
+  for (const [command, kind] of [["sendSelection", "selection"], ["attachCurrentFile", "current"]] as const) {
+    context.subscriptions.push(vscode.commands.registerCommand(`ompChatExtend.${command}`, () => provider.attachEditor(kind)));
+  }
 
   context.subscriptions.push(provider);
   context.subscriptions.push({
     dispose: () => {
-      void sessions.dispose();
+      void stopSessions?.();
       disposeToolFileLog();
       disposeErrorLog();
     },
   });
 
-  void sessions.ensureStarted().catch((err) => {
-    logError("Failed to start omp session on activate", err);
-  });
-
-  // Preload the model list once at startup so the picker opens instantly;
-  // `ompChatExtend.newChat`/session-ready refresh keeps it fresh. Reload if the
-  // omp binary path changes, since the cache is keyed on it.
-  const preloadModels = () => {
-    const ompPath =
-      vscode.workspace.getConfiguration("ompChatExtend").get<string>("ompPath", "omp") || "omp";
-    void preloadOmpModels(ompPath).catch(() => {
-      // Non-fatal: the picker falls back to a fresh fetch on miss.
-    });
-  };
-  preloadModels();
-  context.subscriptions.push(
-    vscode.workspace.onDidChangeConfiguration((e) => {
-      if (e.affectsConfiguration("ompChatExtend.ompPath")) {
-        invalidateOmpModelCache();
-        preloadModels();
-      }
-    }),
-  );
 }
 
-export function deactivate(): void {
-  // disposed via subscriptions
+export async function deactivate(): Promise<void> {
+  await stopSessions?.();
 }

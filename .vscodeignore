@@ -14,3 +14,10 @@ debug-*
 package-lock.json
 biome.json
 *.json.bak
+test/**
+.superpowers/**
+scripts/**
+AGENTS.md
+docs/**
+!docs/superpowers/specs/*-omp-feature-parity-design.md
+!docs/superpowers/plans/*-omp-feature-parity.md

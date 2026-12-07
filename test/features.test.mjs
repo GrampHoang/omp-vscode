@@ -1,657 +1,189 @@
-import test from "node:test";
 import assert from "node:assert/strict";
-import fs from "node:fs";
+import { build } from "esbuild";
+import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
+import os from "node:os";
+import { fileURLToPath } from "node:url";
+import { createRequire } from "node:module";
+import path from "node:path";
+import test from "node:test";
 
-test("isSlashCommand recognizes newly added and legacy commands", () => {
-  const known = {
-    new: true,
-    clear: true,
-    stop: true,
-    restart: true,
-    model: true,
-    thinking: true,
-    advisor: true,
-    mode: true,
-    attach: true,
-    files: true,
-    folder: true,
-    terminal: true,
-    cmd: true,
-    usage: true,
-    history: true,
-    tabs: true,
-    help: true,
+const require = createRequire(import.meta.url);
+const { outputFiles } = await build({ entryPoints: ["src/chat/chatViewProvider.ts"], bundle: true, external: ["vscode"], platform: "node", format: "cjs", write: false });
+const load = new Function("require", "module", "exports", "__dirname", outputFiles[0].text);
+const noop = () => ({ dispose() {} });
+
+function host(messages = [], trusted = true, fullResult, initial = "ready", cwd = process.cwd(), allowed = []) {
+  const events = {}, posts = [], mutations = [], opened = [], answers = [], status = { a: initial, b: initial };
+  let current = "a", starts = 0, snapshots = 0;
+  const uri = s => ({ fsPath: s, path: s, with: ({ path }) => uri(path), toString: () => s });
+  const vscode = {
+    Uri: { file: uri, parse: s => uri(s.startsWith("file://") ? fileURLToPath(s) : s), joinPath: (u, ...p) => uri(path.join(u.fsPath, ...p)) },
+    workspace: { isTrusted: trusted, workspaceFolders: [{ uri: uri(cwd) }], openTextDocument: async ({content}) => ({content}), onDidChangeConfiguration: noop, getConfiguration: () => ({ get: (_k, d) => d }) },
+    commands: { executeCommand: (_cmd, u) => opened.push(String(u)) },
+    env: { openExternal: u => opened.push(String(u)) }, window: { showTextDocument: async doc => opened.push(doc.content), showInformationMessage: noop, showWarningMessage: noop },
   };
-
-  assert.equal(Boolean(known["advisor"]), true);
-  assert.equal(Boolean(known["thinking"]), true);
-  assert.equal(Boolean(known["model"]), true);
-  assert.equal(Boolean(known["unknown"]), false);
-});
-
-test("reasoning model detection identifies thinking capabilities", () => {
-  const modelWithReasoning = {
-    id: "gpt-5.6-sol",
-    name: "GPT 5.6 Sol",
-    reasoning: true,
-    thinking: ["low", "medium", "high", "max"],
-  };
-
-  const modelWithoutReasoning = {
-    id: "claude-3-5-haiku",
-    name: "Claude 3.5 Haiku",
-    reasoning: false,
-    thinking: null,
-  };
-
-  const isReasoningSupported = (m) => Boolean(m?.reasoning || m?.thinking);
-
-  assert.equal(isReasoningSupported(modelWithReasoning), true);
-  assert.equal(isReasoningSupported(modelWithoutReasoning), false);
-  assert.equal(isReasoningSupported(null), false);
-});
-
-test("advisor output regex correctly detects state changes and status reports", () => {
-  const enabledOutput = "Advisor enabled.";
-  const disabledOutput = "Advisor disabled.";
-  const statusEnabledOutput = "Advisor is enabled (openai-codex/gpt-5.6-terra). Context: 0 / 272,000 tokens (0%).";
-  const statusDisabledOutput = "Advisor is disabled.";
-
-  const isEnabled = (text) => /advisor (?:is )?enabled/i.test(text);
-  const isDisabled = (text) => /advisor (?:is )?disabled/i.test(text);
-
-  assert.equal(isEnabled(enabledOutput), true);
-  assert.equal(isEnabled(statusEnabledOutput), true);
-  assert.equal(isEnabled(disabledOutput), false);
-
-  assert.equal(isDisabled(disabledOutput), true);
-  assert.equal(isDisabled(statusDisabledOutput), true);
-  assert.equal(isDisabled(enabledOutput), false);
-});
-
-test("toggleAllCollapses logic ignores flat tool div elements without open property", () => {
-  const elements = [
-    { tagName: "DETAILS", open: false, id: "thinking:1" },
-    { tagName: "DIV", open: undefined, id: null }, // flat tool card
-  ];
-
-  // Only check elements with boolean open property
-  const detailsElements = elements.filter((el) => typeof el.open === "boolean");
-  const anyClosed = detailsElements.some((el) => !el.open);
-  assert.equal(anyClosed, true);
-
-  detailsElements.forEach((el) => { el.open = true; });
-  const allOpenNow = detailsElements.every((el) => el.open);
-  assert.equal(allOpenNow, true);
-});
-test("isCommandTool discriminates bash/shell command tools from file/edit tools", () => {
-  const isCommand = (name) => {
-    const key = String(name || "").toLowerCase();
-    return key === "bash" || key === "shell";
-  };
-
-  assert.equal(isCommand("bash"), true);
-  assert.equal(isCommand("shell"), true);
-  assert.equal(isCommand("read"), false);
-  assert.equal(isCommand("edit"), false);
-  assert.equal(isCommand("write"), false);
-  assert.equal(isCommand("grep"), false);
-});
-test("cleanThinkingText strips leading and trailing empty newlines from thoughts", () => {
-  const cleanThinkingText = (text) => {
-    if (!text) return "";
-    return String(text).replace(/^\n+/, "").replace(/\n+$/, "");
-  };
-
-  const rawThought = "Searching for omp-vscode session files.\n\n\n\n\n\n\n\n\n\n\n\n\n";
-  const cleaned = cleanThinkingText(rawThought);
-  assert.equal(cleaned, "Searching for omp-vscode session files.");
-
-  const multiLineThought = "\n\nLine 1\nLine 2\n\nLine 3\n\n\n";
-  assert.equal(cleanThinkingText(multiLineThought), "Line 1\nLine 2\n\nLine 3");
-});
-test("chat.js evaluates and renders tool message without ReferenceError", async () => {
-  const fs = await import("node:fs");
-  const code = fs.readFileSync("media/chat.js", "utf8");
-
-  globalThis.Node = { TEXT_NODE: 3, ELEMENT_NODE: 1 };
-  const mockEl = () => ({
-    addEventListener: () => {},
-    classList: { add: () => {}, remove: () => {}, toggle: () => {} },
-    style: {},
-    setAttribute: () => {},
-    getAttribute: () => null,
-    hidden: false,
-    querySelector: () => null,
-    querySelectorAll: () => [],
-    contains: () => false,
-    childNodes: [],
-    children: [],
+  const mod = { exports: {} };
+  load(name => name === "vscode" ? vscode : require(name), mod, mod.exports, process.cwd());
+  const session = (id, generation) => ({
+    generation, getStatus: () => ({ state: status[id] }), getMessages: () => { snapshots++; return id === "a" ? messages : []; }, hasEarlierHistory: () => false,
+    getToolResult: (id, toolId) => (id === "large" && toolId === "call" ? fullResult : undefined),
+    getQueue: () => ({ steering: [], followUp: [], liveSteered: 0 }), getCommands: () => [],
+    getApprovalMode: () => undefined, getModelLabel: () => "fixture", getThinkingLevel: () => undefined,
+    isReasoningSupported: () => false, isAdvisorEnabled: () => undefined, getContextUsage: () => null, getAttachments: () => allowed,
+    getWorkspaceCwdPath: () => cwd, getSessionId: () => id, send: async (text, mode) => mutations.push(mode ? [id, text, mode] : [id, text]),
+    sendUiResponse: (requestId, value) => answers.push([id, requestId, value]),
+    ensureStarted: async () => { starts++; status[id] = "ready"; },
   });
-
-  let messageHandler = null;
-  const jsdom = {
-    getElementById: () => mockEl(),
-    addEventListener: (event, handler) => {
-      if (event === "message") messageHandler = handler;
-    },
-    querySelector: () => null,
-    querySelectorAll: () => [],
+  const byId = { a: session("a", 1), b: session("b", 2) };
+  const tabs = {
+    active: () => byId[current], getActiveId: () => current, getSession: id => byId[id], getTabs: () => Object.keys(byId).map(id => ({ id, title: id })),
+    ensureStarted: () => byId[current].ensureStarted(), onDidChange: cb => (events.change = cb, noop()), onWireEvent: cb => (events.wire = cb, noop()),
   };
+  const provider = new mod.exports.ChatViewProvider(uri(process.cwd()), tabs, uri("/tmp"));
+  const view = { visible: true, onDidDispose: noop, onDidChangeVisibility: cb => (events.visibility = cb, noop()),
+    webview: { asWebviewUri: u => u, cspSource: "https://fixture.invalid", onDidReceiveMessage: cb => (events.receive = cb, noop()), postMessage: m => posts.push(m) } };
+  provider.resolveWebviewView(view);
+  return { events, posts, view, mutations, opened, answers, starts: () => starts, snapshots: () => snapshots,
+    wire: (id, event) => events.wire({ tabId: id, session: byId[id], event }),
+    active: id => { current = id; events.change({ tabId: id, change: { type: "reset" } }); } };
+}
 
-  globalThis.document = jsdom;
-  globalThis.window = jsdom;
-  globalThis.acquireVsCodeApi = () => ({ postMessage: () => {} });
-
-  const fn = new Function(code);
-  fn();
-
-  assert.equal(typeof messageHandler, "function");
-
-  let renderError = null;
-  const origErr = console.error;
-  console.error = (...args) => {
-    if (String(args[0] || "").includes("render failed")) {
-      renderError = args.join(" ");
-    }
-    origErr(...args);
-  };
-
-  try {
-    messageHandler({
-      data: {
-        type: "ready",
-        status: { state: "ready" },
-        messages: [
-          {
-            id: "m1",
-            role: "assistant",
-            parts: [
-              { kind: "text", text: "hi" },
-              { kind: "tool", name: "read", status: "done", fileRefs: [{ path: "foo.ts" }] }
-            ]
-          }
-        ]
-      }
-    });
-  } finally {
-    console.error = origErr;
+test("steady-state host traffic is independent of history; hide drops traffic and reveal resyncs once", async t => {
+  const sizes = [];
+  for (const prior of [16, 256]) {
+    const history = Array.from({ length: prior }, (_, i) => ({ id: `old-${i}`, role: "user", createdAt: 1, parts: [{ kind: "text", text: `history-sentinel-${i}` }] }));
+    const h = host(history);
+    assert.equal(h.starts(), 0);
+    await h.events.receive({ type: "ready" });
+    assert.equal(h.starts(), 1);
+    assert.ok(h.posts.at(-1).messages.length <= 80);
+    const before = h.snapshots();
+    h.posts.length = 0;
+    const change = { type: "partDelta", id: "live", index: 0, kind: "text", delta: "abcdefgh" };
+    for (let i = 0; i < 80; i++) h.events.change({ tabId: "a", change });
+    assert.equal(h.snapshots(), before);
+    assert.equal(h.posts.length, 80);
+    assert.ok(h.posts.every(p => p.type === "partDelta" && p.tabId === "a" && p.generation === 1));
+    const posted = JSON.stringify(h.posts);
+    assert.ok(!posted.includes("history-sentinel"));
+    sizes.push(Buffer.byteLength(posted));
+    h.posts.length = 0;
+    h.events.change({ tabId: "b", change });
+    h.view.visible = false; h.events.visibility();
+    for (let i = 0; i < 80; i++) h.events.change({ tabId: "a", change });
+    assert.equal(h.posts.length, 0);
+    h.view.visible = true; h.events.visibility();
+    assert.deepEqual(h.posts.map(p => p.type), ["ready"]);
   }
-
-  assert.equal(renderError, null);
+  assert.equal(sizes[0], sizes[1]);
+  t.diagnostic(`80 scoped delta posts, 16/256 prior turns: ${sizes.join("/")} serialized bytes; hidden transcript: 0 bytes`);
 });
 
-test("OMP RPC live commands build correct payloads without settings.json", () => {
-  const buildSetModelPayload = (provider, modelId) => ({
-    type: "set_model",
-    provider,
-    modelId,
-  });
-  const buildSetThinkingPayload = (level) => ({
-    type: "set_thinking_level",
-    level,
-  });
-
-  const modelPayload = buildSetModelPayload("google-antigravity", "gemini-3.8-flash");
-  assert.deepEqual(modelPayload, {
-    type: "set_model",
-    provider: "google-antigravity",
-    modelId: "gemini-3.8-flash",
-  });
-
-  const thinkingPayload = buildSetThinkingPayload("medium");
-  assert.deepEqual(thinkingPayload, {
-    type: "set_thinking_level",
-    level: "medium",
-  });
+test("large collapsed results are bounded before the webview boundary", async t => {
+  const body = "x".repeat(2 * 1024 * 1024);
+  const h = host([{ id: "large", role: "assistant", createdAt: 1, parts: [{ kind: "tool", id: "call", name: "future-tool", status: "error", outputPreview: body }] }]);
+  await h.events.receive({ type: "ready" });
+  const snapshot = h.posts.at(-1);
+  assert.ok(snapshot.messages[0].parts[0].outputPreview.length <= 2000);
+  assert.equal(snapshot.messages[0].parts[0].status, "error");
+  assert.ok(Buffer.byteLength(JSON.stringify(snapshot)) < 8192);
+  t.diagnostic(`2 MiB source tool output: ${Buffer.byteLength(JSON.stringify(snapshot))} bytes in initial IPC snapshot`);
 });
 
-test("OMP start arguments omit model and thinking by default to preserve OMP global config", () => {
-  const buildArgs = (cwd, options = {}) => {
-    const args = ["--mode", "rpc", "--cwd", cwd];
-    if (options.model) args.push("--model", options.model);
-    if (options.thinking) args.push("--thinking", options.thinking);
-    return args;
-  };
-
-  // When starting clean without settings.json overrides
-  const cleanArgs = buildArgs("/workspace", {});
-  assert.deepEqual(cleanArgs, ["--mode", "rpc", "--cwd", "/workspace"]);
-  assert.equal(cleanArgs.includes("--model"), false);
-  assert.equal(cleanArgs.includes("--thinking"), false);
-
-  // When user explicitly selected an override in memory
-  const overrideArgs = buildArgs("/workspace", { model: "anthropic/claude-3-5-sonnet", thinking: "high" });
-  assert.deepEqual(overrideArgs, [
-    "--mode",
-    "rpc",
-    "--cwd",
-    "/workspace",
-    "--model",
-    "anthropic/claude-3-5-sonnet",
-    "--thinking",
-    "high",
-  ]);
+test("the image payload crosses IPC only after opening its owning tool", async () => {
+  const data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/nCoAAAAASUVORK5CYII=";
+  const h = host([{ id: "large", role: "assistant", parts: [{ kind: "tool", id: "call", name: "image", status: "done", outputPreview: "image" }] }],
+    true, { content: [{ type: "image", mimeType: "image/png", data }] });
+  await h.events.receive({ type: "ready" });
+  assert.ok(!JSON.stringify(h.posts).includes(data));
+  await h.events.receive({ type: "openToolResult", tabId: "a", generation: 1, id: "large", toolId: "call" });
+  assert.equal(h.posts.at(-1).src, `data:image/png;base64,${data}`);
+  assert.equal(h.posts.at(-1).tabId, "a");
+  h.active("b");
+  h.posts.length = 0;
+  await h.events.receive({ type: "openToolResult", tabId: "a", generation: 1, id: "large", toolId: "call" });
+  assert.deepEqual(h.posts, []);
 });
 
-test("turn progress formats elapsed time and active tool/thinking action", () => {
-  const formatAction = (parts) => {
-    if (!parts || !parts.length) return "Thinking…";
-    const last = parts[parts.length - 1];
-    if (last.kind === "thinking") {
-      const text = (last.text || "").trim();
-      return text ? `Thinking: ${text.slice(0, 30)}` : "Thinking…";
-    }
-    if (last.kind === "tool") {
-      const toolName = last.name || "tool";
-      if (last.status === "running") {
-        return `Running ${toolName}: ${last.inputPreview || ""}`;
-      }
-      return `Completed ${toolName} · next step…`;
-    }
-    if (last.kind === "text") return "Responding…";
-    return "Working…";
-  };
-
-  assert.equal(formatAction([]), "Thinking…");
-  assert.equal(formatAction([{ kind: "thinking", text: "Analyzing project files" }]), "Thinking: Analyzing project files");
-  assert.equal(
-    formatAction([
-      { kind: "thinking", text: "done thinking" },
-      { kind: "tool", name: "bash", status: "running", inputPreview: "npm test" },
-    ]),
-    "Running bash: npm test"
-  );
-  assert.equal(
-    formatAction([
-      { kind: "tool", name: "bash", status: "done" },
-    ]),
-    "Completed bash · next step…"
-  );
-  assert.equal(
-    formatAction([
-      { kind: "text", text: "Here is the summary" },
-    ]),
-    "Responding…"
-  );
+test("stale tab/generation cannot send prompts; unsafe URLs are never executed", async () => {
+  const h = host();
+  await h.events.receive({ type: "ready" });
+  h.active("b");
+  await h.events.receive({ type: "send", tabId: "a", generation: 1, text: "other tab" });
+  await h.events.receive({ type: "send", tabId: "b", generation: 1, text: "other process" });
+  await h.events.receive({ type: "send", tabId: "b", generation: 2, text: "intended" });
+  assert.deepEqual(h.mutations, [["b", "intended"]]);
+  for (const url of ["command:workbench.action.closeWindow", "javascript:alert(1)", "file:///etc/passwd", "https://name:password@example.org/"]) {
+    await h.events.receive({ type: "openExternal", tabId: "b", generation: 2, url });
+  }
+  assert.deepEqual(h.opened, []);
 });
 
-test("renderMarkdownish parses fenced codeblocks without inverting subsequent text on inline backticks", () => {
-  const code = fs.readFileSync("media/chat.js", "utf8");
-
-  let messagesInnerHTML = "";
-  const mockEl = (id = "") => ({
-    id,
-    addEventListener: () => {},
-    classList: { add: () => {}, remove: () => {}, toggle: () => {} },
-    style: {},
-    setAttribute: () => {},
-    getAttribute: () => null,
-    hidden: false,
-    querySelector: () => null,
-    querySelectorAll: () => [],
-    contains: () => false,
-    childNodes: [],
-    children: [],
-    innerHTML: "",
-  });
-
-  let messageHandler = null;
-  const messagesEl = {
-    ...mockEl("messages"),
-    get innerHTML() { return messagesInnerHTML; },
-    set innerHTML(val) { messagesInnerHTML = val; },
-  };
-  const jsdom = {
-    getElementById: (id) => (id === "messages" ? messagesEl : mockEl(id)),
-    addEventListener: (event, handler) => {
-      if (event === "message") messageHandler = handler;
-    },
-    querySelector: () => null,
-    querySelectorAll: () => [],
-  };
-
-  globalThis.document = jsdom;
-  globalThis.window = jsdom;
-  globalThis.acquireVsCodeApi = () => ({ postMessage: () => {} });
-
-  const fn = new Function(code);
-  fn();
-
-  assert.equal(typeof messageHandler, "function");
-  console.error = (...args) => console.log("TEST ERROR:", ...args);
-  const input = `In markdown you use \`\`\` for code blocks:
-\`\`\`
-[spinner] Thinking (12s) · Analyzing git status...
-\`\`\`
-or
-\`\`\`
-[spinner] Working (28s) · bash "npm test"
-\`\`\`
-`;
-
-  messageHandler({
-    data: {
-      type: "ready",
-      status: { state: "ready" },
-      messages: [
-        {
-          id: "m1",
-          role: "assistant",
-          parts: [{ kind: "text", text: input }],
-        },
-      ],
-    },
-  });
-  assert.equal(messagesInnerHTML.includes("class=\"md-pre\""), true);
-  assert.equal(messagesInnerHTML.includes("<p>or</p>"), true);
-  assert.equal(messagesInnerHTML.includes("Thinking (12s)"), true);
-  assert.equal(messagesInnerHTML.includes("Working (28s)"), true);
+test("restricted workspaces never start a backend from webview readiness", async () => {
+  const h = host([], false);
+  await h.events.receive({ type: "ready" });
+  assert.equal(h.starts(), 0);
+  assert.match(h.posts.at(-1).message, /trust/i);
 });
 
-test("thinking block includes live duration label and latest thinking snippet preview", () => {
-  const code = fs.readFileSync("media/chat.js", "utf8");
-
-  globalThis.Node = { TEXT_NODE: 3, ELEMENT_NODE: 1 };
-  let messagesInnerHTML = "";
-  const mockEl = (id = "") => ({
-    id,
-    addEventListener: () => {},
-    classList: { add: () => {}, remove: () => {}, toggle: () => {} },
-    style: {},
-    setAttribute: () => {},
-    getAttribute: () => null,
-    hidden: false,
-    querySelector: () => null,
-    querySelectorAll: () => [],
-    contains: () => false,
-    childNodes: [],
-    children: [],
-    innerHTML: "",
-  });
-
-  let messageHandler = null;
-  const messagesEl = {
-    ...mockEl("messages"),
-    get innerHTML() { return messagesInnerHTML; },
-    set innerHTML(val) { messagesInnerHTML = val; },
-  };
-  const jsdom = {
-    getElementById: (id) => (id === "messages" ? messagesEl : mockEl(id)),
-    addEventListener: (event, handler) => {
-      if (event === "message") messageHandler = handler;
-    },
-    querySelector: () => null,
-    querySelectorAll: () => [],
-  };
-
-  globalThis.document = jsdom;
-  globalThis.window = jsdom;
-  globalThis.acquireVsCodeApi = () => ({ postMessage: () => {} });
-
-  const fn = new Function(code);
-  fn();
-
-  const thinkingText = "Starting to analyze project structure\n* Checking package.json\n- Verified extension configuration";
-
-  messageHandler({
-    data: {
-      type: "ready",
-      status: { state: "ready" },
-      messages: [
-        {
-          id: "m2",
-          role: "assistant",
-          parts: [
-            {
-              kind: "thinking",
-              text: thinkingText,
-              startedAt: Date.now() - 14000,
-              endedAt: Date.now(),
-            },
-          ],
-        },
-      ],
-    },
-  });
-
-  assert.equal(messagesInnerHTML.includes("class=\"collapse thinking"), true);
-  assert.equal(messagesInnerHTML.includes("Thought for 14s"), true);
-  assert.equal(messagesInnerHTML.includes("class=\"thinking-preview\""), true);
-  assert.equal(messagesInnerHTML.includes("Verified extension configuration"), true);
+test("a hidden first handshake neither starts OMP nor drops the reveal", async () => {
+  const h = host([], true, undefined, "stopped");
+  h.view.visible = false;
+  await h.events.receive({ type: "ready" });
+  assert.equal(h.starts(), 0);
+  assert.deepEqual(h.posts, []);
+  h.view.visible = true;
+  h.events.visibility();
+  assert.equal(h.starts(), 1);
+  assert.deepEqual(h.posts.map(p => p.type), ["ready"]);
 });
 
-test("active status bar is displayed above composer during busy turns even when thinking and tools are hidden", () => {
-  const code = fs.readFileSync("media/chat.js", "utf8");
-
-  globalThis.Node = { TEXT_NODE: 3, ELEMENT_NODE: 1 };
-  let statusBarHidden = true;
-  let statusBarTime = "";
-  let statusBarLabel = "";
-
-  const statusBarEl = {
-    id: "activeStatusBar",
-    get hidden() { return statusBarHidden; },
-    set hidden(val) { statusBarHidden = Boolean(val); },
-  };
-  const statusTimeEl = {
-    id: "activeStatusTime",
-    get textContent() { return statusBarTime; },
-    set textContent(val) { statusBarTime = String(val); },
-  };
-  const statusLabelEl = {
-    id: "activeStatusLabel",
-    get textContent() { return statusBarLabel; },
-    set textContent(val) { statusBarLabel = String(val); },
-  };
-
-  const mockEl = (id = "") => ({
-    id,
-    addEventListener: () => {},
-    classList: { add: () => {}, remove: () => {}, toggle: () => {} },
-    style: {},
-    setAttribute: () => {},
-    getAttribute: () => null,
-    hidden: false,
-    querySelector: () => null,
-    querySelectorAll: () => [],
-    contains: () => false,
-    childNodes: [],
-    children: [],
-    innerHTML: "",
-  });
-
-  let messageHandler = null;
-  const jsdom = {
-    getElementById: (id) => {
-      if (id === "activeStatusBar") return statusBarEl;
-      if (id === "activeStatusTime") return statusTimeEl;
-      if (id === "activeStatusLabel") return statusLabelEl;
-      return mockEl(id);
-    },
-    addEventListener: (event, handler) => {
-      if (event === "message") messageHandler = handler;
-    },
-    querySelector: () => null,
-    querySelectorAll: () => [],
-  };
-
-  globalThis.document = jsdom;
-  globalThis.window = jsdom;
-  globalThis.acquireVsCodeApi = () => ({ postMessage: () => {} });
-
-  const fn = new Function(code);
-  fn();
-
-  // When OMP is busy with hidden thinking and hidden tools
-  messageHandler({
-    data: {
-      type: "ready",
-      status: { state: "busy", detail: "Thinking…" },
-      showThinking: false,
-      showTools: false,
-      showTerminal: false,
-      messages: [
-        {
-          id: "m3",
-          role: "assistant",
-          streaming: true,
-          createdAt: Date.now() - 5000,
-          parts: [
-            {
-              kind: "thinking",
-              text: "Analyzing git status to prepare commit",
-              startedAt: Date.now() - 5000,
-            },
-          ],
-        },
-      ],
-    },
-  });
-
-  assert.equal(statusBarHidden, false);
-  assert.equal(statusBarLabel.includes("Analyzing git status to prepare commit"), true);
-  assert.equal(statusBarTime.includes("s"), true);
+test("a pending extension approval cannot be answered by its previous tab binding or replayed", async () => {
+  const h = host();
+  await h.events.receive({ type: "ready" });
+  h.wire("a", { type: "extension_ui_request", id: "approve", method: "confirm", title: "Approve tool?", message: "Read the fixture file?" });
+  assert.equal(h.posts.at(-1).question.id, "approve");
+  h.active("b");
+  const answer = { type: "answerUiQuestion", tabId: "a", generation: 1, id: "approve", confirmed: false };
+  await h.events.receive(answer);
+  assert.deepEqual(h.answers, []);
+  h.active("a");
+  await h.events.receive(answer);
+  await h.events.receive(answer);
+  assert.deepEqual(h.answers, [["a", "approve", { confirmed: false }]]);
 });
 
-test("active status bar stays hidden on clean startup when no prompts have been sent", () => {
-  const code = fs.readFileSync("media/chat.js", "utf8");
-  const css = fs.readFileSync("media/chat.css", "utf8");
-
-  // Verify CSS explicitly enforces [hidden] rule for active-status-bar
-  assert.equal(css.includes(".active-status-bar[hidden]"), true);
-  assert.equal(css.includes("[hidden] { display: none !important; }"), true);
-
-  globalThis.Node = { TEXT_NODE: 3, ELEMENT_NODE: 1 };
-  let statusBarHidden = true;
-
-  const statusBarEl = {
-    id: "activeStatusBar",
-    get hidden() { return statusBarHidden; },
-    set hidden(val) { statusBarHidden = Boolean(val); },
-  };
-
-  const mockEl = (id = "") => ({
-    id,
-    addEventListener: () => {},
-    classList: { add: () => {}, remove: () => {}, toggle: () => {} },
-    style: {},
-    setAttribute: () => {},
-    getAttribute: () => null,
-    hidden: false,
-    querySelector: () => null,
-    querySelectorAll: () => [],
-    contains: () => false,
-    childNodes: [],
-    children: [],
-    innerHTML: "",
-  });
-
-  let messageHandler = null;
-  const jsdom = {
-    getElementById: (id) => (id === "activeStatusBar" ? statusBarEl : mockEl(id)),
-    addEventListener: (event, handler) => {
-      if (event === "message") messageHandler = handler;
-    },
-    querySelector: () => null,
-    querySelectorAll: () => [],
-  };
-
-  globalThis.document = jsdom;
-  globalThis.window = jsdom;
-  globalThis.acquireVsCodeApi = () => ({ postMessage: () => {} });
-
-  const fn = new Function(code);
-  fn();
-
-  // Clean startup with empty messages and starting status
-  messageHandler({
-    data: {
-      type: "ready",
-      status: { state: "starting", detail: "Starting…" },
-      messages: [],
-    },
-  });
-
-  assert.equal(statusBarHidden, true);
+test("file links cannot escape a workspace through symlinks; explicitly attached files remain openable", async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "omp-vscode-link-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const root = path.join(dir, "workspace"), outside = path.join(dir, "outside.txt"), attached = path.join(dir, "attached.txt");
+  await mkdir(root);
+  await Promise.all([writeFile(path.join(root, "in.txt"), "in"), writeFile(outside, "outside"), writeFile(attached, "attached")]);
+  await symlink(outside, path.join(root, "out-link"));
+  const h = host([], true, undefined, "ready", root, [{id:"chosen",kind:"file",label:"attached",fsPath:attached}]);
+  await h.events.receive({ type: "ready" });
+  for (const url of ["out-link", "../outside.txt", "in.txt", attached]) await h.events.receive({type:"openExternal", url, tabId:"a", generation:1});
+  assert.deepEqual(h.opened, [path.join(root, "in.txt"), attached]);
 });
 
-test("native OMP RPC commands (export_html, get_session_stats, compact) build valid request payloads", () => {
-  const makeReq = (type, id = 1) => ({ type, id });
-
-  assert.deepEqual(makeReq("export_html"), { type: "export_html", id: 1 });
-  assert.deepEqual(makeReq("get_session_stats"), { type: "get_session_stats", id: 1 });
-  assert.deepEqual(makeReq("compact"), { type: "compact", id: 1 });
+test("a hidden prompt failure is delivered once on the owning tab, without background IPC", async () => {
+  const h = host();
+  await h.events.receive({ type: "ready" });
+  h.active("b");
+  const count = h.posts.length;
+  h.wire("a", {type:"notice",level:"error",message:"Model rejected this request"});
+  assert.equal(h.posts.length, count);
+  h.active("a");
+  assert.equal(h.posts.at(-1).text, "Model rejected this request");
+  assert.equal(h.posts.at(-1).tabId, "a");
+  h.active("b"); h.active("a");
+  assert.equal(h.posts.filter(p => p.type === "notice").length, 1);
 });
 
-test("renderMarkdownish safely isolates inline <think> tags containing triple backticks without leaking", () => {
-  const code = fs.readFileSync("media/chat.js", "utf8");
-
-  globalThis.Node = { TEXT_NODE: 3, ELEMENT_NODE: 1 };
-  let messagesInnerHTML = "";
-  const mockEl = (id = "") => ({
-    id,
-    addEventListener: () => {},
-    classList: { add: () => {}, remove: () => {}, toggle: () => {} },
-    style: {},
-    setAttribute: () => {},
-    getAttribute: () => null,
-    hidden: false,
-    querySelector: () => null,
-    querySelectorAll: () => [],
-    contains: () => false,
-    childNodes: [],
-    children: [],
-    innerHTML: "",
-  });
-
-  let messageHandler = null;
-  const messagesEl = {
-    ...mockEl("messages"),
-    get innerHTML() { return messagesInnerHTML; },
-    set innerHTML(val) { messagesInnerHTML = val; },
-  };
-  const jsdom = {
-    getElementById: (id) => (id === "messages" ? messagesEl : mockEl(id)),
-    addEventListener: (event, handler) => {
-      if (event === "message") messageHandler = handler;
-    },
-    querySelector: () => null,
-    querySelectorAll: () => [],
-  };
-
-  globalThis.document = jsdom;
-  globalThis.window = jsdom;
-  globalThis.acquireVsCodeApi = () => ({ postMessage: () => {} });
-
-  const fn = new Function(code);
-  fn();
-
-  const inputWithThink = `<think>
-I need to check the code:
-\`\`\`ts
-const x = 1;
-\`\`\`
-Finished thinking
-</think>
-Here is the real answer outside the thinking block!`;
-
-  messageHandler({
-    data: {
-      type: "ready",
-      status: { state: "ready" },
-      messages: [
-        {
-          id: "m4",
-          role: "assistant",
-          parts: [{ kind: "text", text: inputWithThink }],
-        },
-      ],
-    },
-  });
-
-  // Verify thinking is wrapped in <pre class="thinking-body">
-  assert.equal(messagesInnerHTML.includes("class=\"collapse thinking\""), true);
-  assert.equal(messagesInnerHTML.includes("class=\"thinking-body\""), true);
-  assert.equal(messagesInnerHTML.includes("Here is the real answer outside the thinking block!"), true);
+test("opening full answer text respects hidden thinking, including an unfinished inline block", async () => {
+  const h = host([{ id:"answer",role:"assistant",parts:[{kind:"thinking", text:"private part"},{kind:"text",text:"A<thought>private inline</thought>B<think>unfinished"}] }]);
+  await h.events.receive({type:"ready"});
+  await h.events.receive({type:"toggleThinkingVisibility",tabId:"a",generation:1});
+  await h.events.receive({type:"openMessage",id:"answer",tabId:"a",generation:1});
+  assert.deepEqual(h.opened, ["AB"]);
 });

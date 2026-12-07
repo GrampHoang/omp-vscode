@@ -37,6 +37,7 @@ type ActiveCapture = {
   cwd?: string;
   startedAt: number;
   chunks: string[];
+  characters: number;
   done: boolean;
 };
 
@@ -91,6 +92,7 @@ export class TerminalCaptureService implements vscode.Disposable {
           cwd: event.execution.cwd?.fsPath,
           startedAt: Date.now(),
           chunks: [],
+          characters: 0,
           done: false,
         };
         this.active.set(event.execution, capture);
@@ -101,11 +103,12 @@ export class TerminalCaptureService implements vscode.Disposable {
               if (capture.done) {
                 break;
               }
-              capture.chunks.push(String(chunk || ""));
-              // Soft cap while streaming so a runaway command can't blow memory.
-              const joined = capture.chunks.join("");
-              if (joined.length > MAX_OUTPUT_CHARS * 2) {
-                capture.chunks = [joined.slice(-MAX_OUTPUT_CHARS)];
+              const text = String(chunk || "");
+              capture.chunks.push(text);
+              capture.characters += text.length;
+              if (capture.characters > MAX_OUTPUT_CHARS * 2) {
+                capture.chunks = [capture.chunks.join("").slice(-MAX_OUTPUT_CHARS)];
+                capture.characters = MAX_OUTPUT_CHARS;
               }
             }
           } catch {
@@ -174,6 +177,7 @@ export class TerminalCaptureService implements vscode.Disposable {
       d.dispose();
     }
     this.disposables.length = 0;
+    for (const capture of this.active.values()) capture.done = true;
     this.active.clear();
     this.entries.length = 0;
     this.started = false;

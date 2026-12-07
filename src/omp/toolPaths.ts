@@ -22,6 +22,7 @@ export function asToolInputObject(value: unknown): Record<string, unknown> | und
     return undefined;
   }
   if (typeof value === "string") {
+    if (value.length > 8192) return undefined;
     const trimmed = value.trim();
     if (!trimmed) {
       return undefined;
@@ -224,10 +225,8 @@ export function collectToolFileRefs(value: unknown): ToolFileRef[] {
   const refs: ToolFileRef[] = [];
 
   const fromString = (raw: unknown) => {
-    if (typeof raw !== "string") {
-      return;
-    }
-    const trimmed = raw.trim();
+    if (typeof raw !== "string" || refs.length >= 12) return;
+    const trimmed = raw.slice(0, 4096).trim();
     if (!trimmed) {
       return;
     }
@@ -242,6 +241,7 @@ export function collectToolFileRefs(value: unknown): ToolFileRef[] {
     }
     HASHLINE_HEADER_RE.lastIndex = 0;
     HASHLINE_OP_RE.lastIndex = 0;
+    if (raw.length > 4096 || trimmed.includes("\n")) return;
     const split = splitPathAndSelector(trimmed);
     if (split.path) {
       pushRef(refs, split);
@@ -279,7 +279,7 @@ export function collectToolFileRefs(value: unknown): ToolFileRef[] {
 
   for (const key of TOOL_PATH_KEYS) {
     const raw = obj[key];
-    if (typeof raw !== "string" || !raw.trim()) {
+    if (typeof raw !== "string" || raw.length > 4096 || !raw.trim()) {
       continue;
     }
     const split = splitPathAndSelector(raw);
@@ -302,15 +302,16 @@ export function collectToolFileRefs(value: unknown): ToolFileRef[] {
     fromString(obj[key]);
   }
   if (Array.isArray(obj.paths)) {
-    for (const item of obj.paths) {
+    for (const item of obj.paths.slice(0, 12)) {
       fromString(item);
     }
   }
   if (Array.isArray(obj.edits)) {
-    for (const edit of obj.edits) {
-      for (const ref of collectToolFileRefs(edit)) {
-        pushRef(refs, ref);
+    for (const edit of obj.edits.slice(0, 12)) {
+      if (edit && typeof edit === "object" && !Array.isArray(edit.edits)) {
+        for (const ref of collectToolFileRefs(edit)) pushRef(refs, ref);
       }
+      if (refs.length >= 12) break;
     }
   }
 
@@ -326,73 +327,53 @@ export function pickToolPath(obj: Record<string, unknown>): string | undefined {
   return collectToolPaths(obj)[0];
 }
 
-export function compactToolInput(value: unknown): unknown {
-  const obj = asToolInputObject(value);
-  if (!obj) {
-    return value;
-  }
-  const bulkyKeys = new Set([
-    "contents",
-    "content",
-    "new_string",
-    "old_string",
-    "text",
-    "code",
-    "prompt",
-    "message",
-    "input",
-    "_input",
-    "patch",
-  ]);
-  const pathValue = pickToolPath(obj);
-  const hasBulky = Object.keys(obj).some(
-    (key) => bulkyKeys.has(key) && typeof obj[key] === "string" && String(obj[key]).length > 80,
-  );
-  if (!pathValue || !hasBulky) {
-    return obj;
-  }
-  const slim: Record<string, unknown> = { path: pathValue };
-  for (const key of TOOL_PATH_KEYS) {
-    if (typeof obj[key] === "string" && String(obj[key]).trim()) {
-      slim[key] = obj[key];
-    }
-  }
-  // Keep line navigation fields even when input is compacted.
-  for (const key of ["offset", "limit", "sel", "startLine", "endLine", "start_line", "end_line", "line", "to"] as const) {
-    if (obj[key] != null) {
-      slim[key] = obj[key];
-    }
-  }
-  for (const [key, raw] of Object.entries(obj)) {
-    if (key in slim) {
-      continue;
-    }
-    if (typeof raw === "string" && bulkyKeys.has(key)) {
-      if ((key === "input" || key === "_input" || key === "patch") && extractHashlinePath(raw)) {
-        // Keep enough of the hashline header + first op for path/line recovery.
-        slim[key] = raw.length > 240 ? `${raw.slice(0, 240)}…` : raw;
-      } else {
-        slim[key] = raw.length > 80 ? `${raw.slice(0, 80)}…` : raw;
-      }
-      continue;
-    }
-    if (typeof raw === "string" && raw.length > 160) {
-      slim[key] = `${raw.slice(0, 160)}…`;
-      continue;
-    }
-    slim[key] = raw;
-  }
-  return slim;
-}
-
+/** Project before serializing: in particular never call the source's toJSON
+ * or walk the rest of an array after we've consumed the preview budget. */
 export function preview(value: unknown, max = 400): string | undefined {
-  if (value == null) {
-    return undefined;
+  if (value == null || max < 1) return undefined;
+  const clip = (s: string, n: number) => s.length <= n ? s : s.slice(0, Math.max(0, n - 1)) + "…";
+  if (typeof value === "string") return clip(value, max);
+  let chars = max;
+  let nodes = 96;
+  function visit(raw: unknown, depth: number): unknown {
+    --nodes;
+    if (typeof raw === "string") {
+      const text = clip(raw, Math.max(1, chars));
+      chars -= text.length;
+      return text;
+    }
+    if (raw == null || typeof raw === "number" || typeof raw === "boolean") return raw;
+    if (typeof raw !== "object" || depth === 6) return "…";
+    if (Array.isArray(raw)) {
+      const out: unknown[] = [];
+      for (const item of raw) {
+        if (nodes <= 0 || chars <= 0) { out.push("…"); break; }
+        out.push(visit(item, depth + 1));
+      }
+      return out;
+    }
+    const obj = raw as Record<string, unknown>;
+    if (obj.type === "image") {
+      const mime = typeof obj.mimeType === "string" && /^image\/[a-z0-9.+-]{1,32}$/i.test(obj.mimeType) ? obj.mimeType : "image";
+      const data = obj.data;
+      const bytes = typeof data === "string" ? Math.max(0, Math.floor(data.length * 3 / 4) - (data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0)) : undefined;
+      const label = clip(`[${mime}${bytes === undefined ? "" : `, ${bytes} bytes`}]`, Math.max(1, chars));
+      chars -= label.length;
+      return label;
+    }
+    const out: Record<string, unknown> = Object.create(null);
+    // Keep the navigation target even if a huge contents field comes first.
+    for (const key of [...TOOL_PATH_KEYS, "offset", "limit", "sel"] as const) {
+      if (Object.hasOwn(obj, key) && chars > 0 && nodes > 0) out[key] = visit(obj[key], depth + 1);
+    }
+    for (const key in obj) {
+      if (nodes <= 0 || chars <= 0) break;
+      if (!Object.hasOwn(obj, key) || key in out || key === "toJSON") continue;
+      const shortKey = clip(key, Math.min(chars, 100));
+      chars -= shortKey.length;
+      out[shortKey] = visit(obj[key], depth + 1);
+    }
+    return out;
   }
-  const compact = compactToolInput(value);
-  const text = typeof compact === "string" ? compact : JSON.stringify(compact, null, 2);
-  if (!text) {
-    return undefined;
-  }
-  return text.length > max ? `${text.slice(0, max)}…` : text;
+  return clip(JSON.stringify(visit(value, 0), null, 2), max);
 }

@@ -9,10 +9,12 @@ import {
   terminalCapture,
 } from "./terminalCapture";
 type AttachmentHost = {
-  addAttachment(attachment: Omit<import("./types").Attachment, "id"> & { id?: string }): Attachment;
+  addAttachment(attachment: Omit<Attachment, "id"> & { id?: string }): Attachment;
 };
 
 const IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg"]);
+// A 6 KiB raster fits in an 8 KiB chip. Larger originals stay on disk for OMP.
+const THUMBNAIL_BYTES = 6080;
 const TEXT_EXTS = new Set([
   ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".json", ".md", ".txt", ".css", ".scss",
   ".html", ".htm", ".yml", ".yaml", ".toml", ".py", ".rs", ".go", ".java", ".kt", ".swift",
@@ -55,16 +57,9 @@ function mimeFromExt(fsPath: string): string | undefined {
   }
 }
 
-async function maybePreviewDataUrl(fsPath: string, kind: AttachmentKind): Promise<string | undefined> {
-  if (kind !== "image") {
-    return undefined;
-  }
+async function maybePreviewDataUrl(fsPath: string, kind: AttachmentKind, size: number): Promise<string | undefined> {
+  if (kind !== "image" || size > THUMBNAIL_BYTES || path.extname(fsPath).toLowerCase() === ".svg") return;
   try {
-    const stat = await fs.stat(fsPath);
-    // Keep chat thumbnails snappy; larger images still open via native preview.
-    if (stat.size > 4_000_000) {
-      return undefined;
-    }
     const buf = await fs.readFile(fsPath);
     const mime = mimeFromExt(fsPath) ?? "image/png";
     return `data:${mime};base64,${buf.toString("base64")}`;
@@ -132,7 +127,7 @@ export class AttachmentService {
     const stat = await fs.stat(fsPath);
     const kind = kindForPath(fsPath, stat.isDirectory());
     const label = displayPath(fsPath);
-    const previewDataUrl = await maybePreviewDataUrl(fsPath, kind);
+    const previewDataUrl = await maybePreviewDataUrl(fsPath, kind, stat.size);
     const attachment: Omit<Attachment, "id"> = {
       kind,
       label: kind === "folder" ? `${label}/` : label,
@@ -150,6 +145,12 @@ export class AttachmentService {
     mimeType: string;
     base64: string;
   }): Promise<Attachment> {
+    if (!["image/png", "image/jpeg", "image/webp", "image/gif", "image/bmp"].includes(input.mimeType)) {
+      throw new Error("Choose a PNG, JPEG, WebP, GIF or BMP image.");
+    }
+    if (typeof input.base64 !== "string" || input.base64.length > 16 * 1024 * 1024) {
+      throw new Error("Image is larger than 12MB");
+    }
     const raw = Buffer.from(input.base64, "base64");
     if (raw.byteLength === 0) {
       throw new Error("Empty image data");
@@ -161,25 +162,11 @@ export class AttachmentService {
     const dir = path.join(this.storageUri.fsPath, "pasted-images");
     await fs.mkdir(dir, { recursive: true });
 
-    const safeBase = (input.name || "paste")
-      .replace(/[^\w.\-]+/g, "_")
-      .slice(0, 80);
-    const ext =
-      path.extname(safeBase) ||
-      (input.mimeType === "image/jpeg"
-        ? ".jpg"
-        : input.mimeType === "image/webp"
-          ? ".webp"
-          : input.mimeType === "image/gif"
-            ? ".gif"
-            : ".png");
-    const filename = `${Date.now()}-${randomUUID().slice(0, 8)}${ext.startsWith(".") ? ext : `.${ext}`}`;
-    const fsPath = path.join(dir, filename.endsWith(ext) ? filename : `${filename}${ext}`);
-    // Prefer generated unique name.
-    const finalPath = path.join(dir, filename);
-    await fs.writeFile(finalPath, raw);
+    const ext = input.mimeType === "image/jpeg" ? "jpg" : input.mimeType.slice(6);
+    const finalPath = path.join(dir, `${randomUUID()}.${ext}`);
+    await fs.writeFile(finalPath, raw, { mode: 0o600 });
 
-    const previewDataUrl = `data:${input.mimeType || "image/png"};base64,${input.base64}`;
+    const previewDataUrl = raw.byteLength <= THUMBNAIL_BYTES ? `data:${input.mimeType};base64,${input.base64}` : undefined;
     const label = `paste/${path.basename(finalPath)}`;
     const attachment: Omit<Attachment, "id"> = {
       kind: "image",
@@ -260,7 +247,24 @@ export class AttachmentService {
     });
   }
 
+  async attachEditor(kind: "current" | "selection", editor = vscode.window.activeTextEditor): Promise<boolean> {
+    if (!editor || (kind === "selection" && editor.selection.isEmpty)) {
+      void vscode.window.showInformationMessage(kind === "selection" ? "Select some code first." : "Open a file first.");
+      return false;
+    }
+    const { document, selection } = editor;
+    if (kind === "current" && document.uri.scheme === "file") {
+      await this.attachFsPath(document.uri.fsPath);
+    } else {
+      const rel = vscode.workspace.asRelativePath(document.uri);
+      this.sessions.addAttachment({ kind: kind === "selection" ? "selection" : "text", language: document.languageId,
+        label: kind === "selection" ? `${rel} (selection)` : rel, path: rel, content: document.getText(kind === "selection" ? selection : undefined) });
+    }
+    return true;
+  }
+
   async showAttachMenu(): Promise<void> {
+    const editor = vscode.window.activeTextEditor;
     const pick = await vscode.window.showQuickPick(
       [
         { label: "$(file) Attach files…", id: "files" },
@@ -282,12 +286,8 @@ export class AttachmentService {
       await this.attachFolder();
       return;
     }
-    if (pick.id === "current") {
-      await vscode.commands.executeCommand("ompChatExtend.attachCurrentFile");
-      return;
-    }
-    if (pick.id === "selection") {
-      await vscode.commands.executeCommand("ompChatExtend.sendSelection");
+    if (pick.id === "current" || pick.id === "selection") {
+      await this.attachEditor(pick.id, editor);
       return;
     }
     if (pick.id === "terminal") {

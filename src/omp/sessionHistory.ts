@@ -1,158 +1,94 @@
 import { randomUUID } from "crypto";
-import * as fs from "fs";
-import * as readline from "readline";
-import { collectToolFileRefs, collectToolPaths } from "./toolPaths";
-import type { ChatMessage, MessagePart, ToolCallPart } from "./types";
+import { collectToolFileRefs, preview } from "./toolPaths";
+import type { Attachment, ChatMessage, MessagePart, ToolCallPart } from "./types";
 
-const TOOL_PATH_KEYS = [
-  "path",
-  "file_path",
-  "filePath",
-  "filepath",
-  "file",
-  "target_notebook",
-  "target",
-  "entry",
-  "name",
-] as const;
-
-function asToolInputObject(value: unknown): Record<string, unknown> | undefined {
-  if (!value) {
-    return undefined;
-  }
-  if (typeof value === "string") {
-    const trimmed = value.trim();
-    if (!trimmed) {
-      return undefined;
-    }
-    try {
-      const parsed: unknown = JSON.parse(trimmed);
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        return parsed as Record<string, unknown>;
-      }
-    } catch {
-      return undefined;
-    }
-    return undefined;
-  }
-  if (typeof value === "object" && !Array.isArray(value)) {
-    return value as Record<string, unknown>;
-  }
-  return undefined;
-}
-
-function extractHashlinePath(text: string): string | undefined {
-  const match = String(text || "").match(/\[\s*([^\]\n#]+?)\s*#[0-9A-Fa-f]{4,}\s*\]/);
-  const value = match?.[1]?.trim().replace(/^['"]|['"]$/g, "");
-  return value || undefined;
-}
-
-function pickToolPath(obj: Record<string, unknown>): string | undefined {
-  for (const key of TOOL_PATH_KEYS) {
-    const value = obj[key];
-    if (typeof value === "string" && value.trim()) {
-      return value.trim();
-    }
-  }
-  for (const key of ["input", "_input", "patch"] as const) {
-    const nested = obj[key];
-    if (typeof nested === "string" && nested.trim()) {
-      const fromHashline = extractHashlinePath(nested);
-      if (fromHashline) {
-        return fromHashline;
-      }
-    }
-  }
-  if (Array.isArray(obj.paths)) {
-    for (const item of obj.paths) {
-      if (typeof item === "string" && item.trim()) {
-        return item.trim();
-      }
-    }
-  }
-  return undefined;
-}
-
-function compactToolInput(value: unknown): unknown {
-  const obj = asToolInputObject(value);
-  if (!obj) {
-    return value;
-  }
-  const bulkyKeys = new Set([
-    "contents",
-    "content",
-    "new_string",
-    "old_string",
-    "text",
-    "code",
-    "prompt",
-    "message",
-    "input",
-    "_input",
-    "patch",
-  ]);
-  const pathValue = pickToolPath(obj);
-  const hasBulky = Object.keys(obj).some(
-    (key) => bulkyKeys.has(key) && typeof obj[key] === "string" && String(obj[key]).length > 80,
-  );
-  if (!pathValue || !hasBulky) {
-    return obj;
-  }
-  const slim: Record<string, unknown> = { path: pathValue };
-  for (const key of TOOL_PATH_KEYS) {
-    if (typeof obj[key] === "string" && String(obj[key]).trim()) {
-      slim[key] = obj[key];
-    }
-  }
-  for (const [key, raw] of Object.entries(obj)) {
-    if (key in slim) {
-      continue;
-    }
-    if (typeof raw === "string" && bulkyKeys.has(key)) {
-      // Keep a tiny hashline prefix so path recovery still works if needed.
-      if ((key === "input" || key === "_input" || key === "patch") && extractHashlinePath(raw)) {
-        slim[key] = raw.length > 120 ? `${raw.slice(0, 120)}…` : raw;
-      } else {
-        slim[key] = raw.length > 80 ? `${raw.slice(0, 80)}…` : raw;
-      }
-      continue;
-    }
-    if (typeof raw === "string" && raw.length > 160) {
-      slim[key] = `${raw.slice(0, 160)}…`;
-      continue;
-    }
-    slim[key] = raw;
-  }
-  return slim;
-}
-
-function preview(value: unknown, max = 400): string | undefined {
-  if (value == null) {
-    return undefined;
-  }
-  const compact = compactToolInput(value);
-  const text = typeof compact === "string" ? compact : JSON.stringify(compact, null, 2);
-  if (!text) {
-    return undefined;
-  }
-  return text.length > max ? `${text.slice(0, max)}…` : text;
-}
+const HISTORY_SIZE = 80;
+const PART_WINDOW = 48;
+const TEXT_LIMIT = 16_384;
 
 function textFromContent(content: unknown): string | undefined {
-  if (!Array.isArray(content)) {
-    return preview(content);
+  if (!Array.isArray(content)) return preview(content, 2000);
+  let out = "";
+  for (const p of content) {
+    if (p?.type !== "text" || typeof p.text !== "string" || !p.text) continue;
+    if (out) out += "\n";
+    const remaining = 2000 - out.length;
+    if (remaining <= 0 || p.text.length > remaining) return out.slice(0, 1999) + p.text.slice(0, Math.max(0, remaining - 1)) + "…";
+    out += p.text;
   }
-  const texts: string[] = [];
-  for (const part of content) {
-    if (!part || typeof part !== "object") {
-      continue;
-    }
-    const record = part as Record<string, unknown>;
-    if (record.type === "text" && typeof record.text === "string" && record.text) {
-      texts.push(record.text);
-    }
+  return out || undefined;
+}
+
+function displayFallback(block: Record<string, unknown>): MessagePart {
+  if (block.type === "redactedThinking") return {kind:"thinking", text:"Reasoning redacted by the provider."};
+  if (block.type === "image") {
+    const mime = typeof block.mimeType === "string" && /^image\/[a-z0-9.+-]{1,32}$/i.test(block.mimeType) ? block.mimeType : "image";
+    return {kind:"text",text:`Image (${mime}); inline source not loaded.`};
   }
-  return texts.length ? preview(texts.join("\n")) : undefined;
+  // Show unfamiliar content literally. Neither embedded fences nor <think>
+  // syntax may change its interpretation, and data is bounded before encoding.
+  const source = (preview(block, 640) || "Unknown content").replace(/`/g, "\\u0060").replace(/</g, "\\u003c");
+  return {kind:"text",text:`\`\`\`text\n${source}\n\`\`\``};
+}
+
+export function projectTool(tool: ToolCallPart): ToolCallPart {
+  const fileRefs = tool.fileRefs?.slice(0, 8).filter(ref => ref.path.length <= 2048).map(ref => ({...ref}));
+  return {
+    kind: "tool", id: tool.id, name: tool.name.slice(0, 128), status: tool.status,
+    inputPreview: preview(tool.inputPreview, 800), outputPreview: preview(tool.outputPreview, 2000),
+    fileRefs, filePaths: fileRefs?.length ? undefined : tool.filePaths?.slice(0, 8).filter(path => path.length <= 2048),
+  };
+}
+
+/** Expose attachment chips, never the source text/base64 intended for OMP.
+ * Keep every composer ID so no attachment is silently sent out of view. */
+export function projectAttachments(attachments: readonly Attachment[], limit = attachments.length): Attachment[] {
+  const chips: Attachment[] = [];
+  let thumbBudget = 32_768;
+  for (let i = 0; i < Math.min(limit, attachments.length); i++) {
+    const {id, kind, label, path, fsPath, previewDataUrl} = attachments[i];
+    const thumbnail = previewDataUrl && previewDataUrl.length <= Math.min(thumbBudget, 8192) ? previewDataUrl : undefined;
+    thumbBudget -= thumbnail?.length ?? 0;
+    chips.push({id, kind, label: label.slice(0, 256), previewDataUrl: thumbnail,
+      path: path && path.length <= 4096 ? path : undefined, fsPath: fsPath && fsPath.length <= 4096 ? fsPath : undefined});
+  }
+  return chips;
+}
+
+/** A bounded DTO, never a mutable reference to a running OMP message. endIndex is exclusive. */
+export function projectMessage(message: ChatMessage, endIndex = (message.partOffset ?? 0) + message.parts.length): ChatMessage {
+  const sourceOffset = message.partOffset ?? 0;
+  const end = Math.max(0, Math.min(message.parts.length, Math.trunc(endIndex) - sourceOffset));
+  const start = Math.max(0, end - PART_WINDOW);
+  const partOffset = sourceOffset + start;
+  let remaining = TEXT_LIMIT;
+  const parts = message.parts.slice(start, end).map(part => {
+    if (part.kind === "tool") return projectTool(part);
+    const text = part.text.slice(0, remaining);
+    remaining -= text.length;
+    return {...part, text, textTruncated: part.textTruncated || text.length < part.text.length};
+  });
+  const attachments = message.attachments && projectAttachments(message.attachments, 12);
+  return { id: message.id, role: message.role, createdAt: message.createdAt, streaming: message.streaming,
+    partOffset, partCount: message.partCount ?? message.parts.length, parts, attachments };
+}
+
+export function projectMessages(messages: readonly ChatMessage[]): ChatMessage[] {
+  const window: ChatMessage[] = [];
+  let historical = 0;
+  let chars = 0;
+  for (let i = messages.length - 1; i >= 0; --i) {
+    const row = messages[i];
+    if (!row.streaming && (++historical > HISTORY_SIZE || chars > 512 * 1024)) continue;
+    const projected = projectMessage(row);
+    for (const p of projected.parts) {
+      chars += p.kind === "tool" ? (p.inputPreview?.length ?? 0) + (p.outputPreview?.length ?? 0)
+        + (p.fileRefs ?? p.filePaths ?? []).reduce((n, ref) => n + (typeof ref === "string" ? ref : ref.path).length, 0) : p.text.length;
+    }
+    for (const a of projected.attachments ?? []) chars += (a.previewDataUrl?.length ?? 0) + (a.fsPath?.length ?? 0) + (a.path?.length ?? 0);
+    window.push(projected);
+  }
+  return window.reverse();
 }
 
 function createdAtOf(raw: Record<string, unknown>, fallback: number): number {
@@ -170,48 +106,6 @@ function createdAtOf(raw: Record<string, unknown>, fallback: number): number {
 }
 
 /**
- * Read an omp session `.jsonl` and return message payloads in `get_messages` shape.
- * Used when RPC history exceeds the 1 MiB stdout frame limit.
- */
-export async function messagesFromSessionFile(filePath: string): Promise<unknown[]> {
-  // A freshly created omp session reports its `.jsonl` path via state before the
-  // file is flushed to disk (VS Code restart races session-file creation). Treat
-  // a missing/transient file as "no history yet" rather than a fatal error.
-  try {
-    await fs.promises.access(filePath, fs.constants.R_OK);
-  } catch {
-    return [];
-  }
-  const stream = fs.createReadStream(filePath, { encoding: "utf8" });
-  const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
-  const messages: unknown[] = [];
-  try {
-    for await (const line of rl) {
-      if (!line.trim()) {
-        continue;
-      }
-      let row: Record<string, unknown>;
-      try {
-        row = JSON.parse(line) as Record<string, unknown>;
-      } catch {
-        continue;
-      }
-      if (row.type !== "message") {
-        continue;
-      }
-      const message = row.message;
-      if (message && typeof message === "object") {
-        messages.push(message);
-      }
-    }
-  } finally {
-    rl.close();
-    stream.destroy();
-  }
-  return messages;
-}
-
-/**
  * Convert omp `get_messages` payload into UI ChatMessage list.
  * toolResult rows are folded into the matching assistant toolCall parts.
  */
@@ -220,14 +114,42 @@ export function chatMessagesFromOmp(rawMessages: unknown[]): ChatMessage[] {
   const toolIndex = new Map<string, { messageIndex: number; partIndex: number }>();
   let fallbackTime = Date.now();
 
-  for (const raw of rawMessages) {
+  // Skip old turns before converting their payloads. Tool results following the
+  // oldest retained call are still folded, including across input pages.
+  let start = rawMessages.length;
+  let count = 0;
+  while (start > 0 && count < HISTORY_SIZE) {
+    const raw = rawMessages[--start] as Record<string, unknown> | null;
+    const role = raw?.type === "message" ? (raw.message as Record<string, unknown> | null)?.role : raw?.role;
+    if (role === "user" || role === "assistant" || role === "bashExecution") ++count;
+  }
+  for (let i = start; i < rawMessages.length; ++i) {
+    const raw = rawMessages[i];
     if (!raw || typeof raw !== "object") {
       continue;
     }
-    const row = raw as Record<string, unknown>;
+    const entry = raw as Record<string, unknown>;
+    const row = entry.type === "message" ? entry.message as Record<string, unknown> : entry;
+    if (!row || typeof row !== "object") continue;
+    const durableId = entry.type === "message" && typeof entry.id === "string" ? entry.id : undefined;
     const role = String(row.role ?? "");
     fallbackTime += 1;
     const createdAt = createdAtOf(row, fallbackTime);
+
+    if (role === "bashExecution") {
+      const id = durableId ?? randomUUID();
+      const result = row.cancelled ? "cancelled" : typeof row.exitCode === "number" ? `exit ${row.exitCode}` : "";
+      const flags = [row.excludeFromContext ? "excluded from model context" : "", result, row.truncated ? "output truncated by OMP" : ""].filter(Boolean);
+      const command = preview(row.command, 600) ?? "";
+      out.push({id, role: "system", createdAt, parts: [{
+        kind: "tool", id: `${id}:bash`, name: "bash", status: row.cancelled || (typeof row.exitCode === "number" && row.exitCode !== 0) ? "error" : "done",
+        inputPreview: `${flags.length ? `[${flags.join(", ")}] ` : ""}${row.excludeFromContext ? "!!" : "!"}${command}`,
+        // The owner's editor can open this exact native output. Only the
+        // bounded projectTool DTO crosses into the renderer.
+        outputPreview: typeof row.output === "string" ? row.output : undefined,
+      }]});
+      continue;
+    }
 
     if (role === "user") {
       const nested = row.message as Record<string, unknown> | undefined;
@@ -237,6 +159,7 @@ export function chatMessagesFromOmp(rawMessages: unknown[]): ChatMessage[] {
           ? (nested.content as unknown[])
           : [];
       const parts: MessagePart[] = [];
+      if (typeof row.content === "string") parts.push({ kind: "text", text: row.content });
       for (const part of content) {
         if (!part || typeof part !== "object") {
           continue;
@@ -244,7 +167,7 @@ export function chatMessagesFromOmp(rawMessages: unknown[]): ChatMessage[] {
         const p = part as Record<string, unknown>;
         if (p.type === "text" && typeof p.text === "string") {
           parts.push({ kind: "text", text: p.text });
-        }
+        } else parts.push(displayFallback(p));
       }
       if (parts.length === 0) {
         const text = textFromContent(content);
@@ -253,7 +176,7 @@ export function chatMessagesFromOmp(rawMessages: unknown[]): ChatMessage[] {
         }
       }
       out.push({
-        id: randomUUID(),
+        id: durableId ?? randomUUID(),
         role: "user",
         createdAt,
         parts,
@@ -270,6 +193,8 @@ export function chatMessagesFromOmp(rawMessages: unknown[]): ChatMessage[] {
           continue;
         }
         const p = part as Record<string, unknown>;
+        // Native provider replay records are not assistant display content.
+        if (p.type === "fallback" || p.type === "anthropicServerTool") continue;
         if (p.type === "thinking") {
           const thinking = typeof p.thinking === "string" ? p.thinking.replace(/^\n+|\n+$/g, "") : "";
           parts.push({ kind: "thinking", text: thinking });
@@ -294,7 +219,7 @@ export function chatMessagesFromOmp(rawMessages: unknown[]): ChatMessage[] {
           };
           toolIndex.set(id, { messageIndex, partIndex: parts.length });
           parts.push(tool);
-        }
+        } else parts.push(displayFallback(p));
       }
       const nestedMeta = (row.message as Record<string, unknown> | undefined) ?? row;
       const duration = Number(nestedMeta.duration);
@@ -324,7 +249,7 @@ export function chatMessagesFromOmp(rawMessages: unknown[]): ChatMessage[] {
       }
 
       out.push({
-        id: randomUUID(),
+        id: durableId ?? randomUUID(),
         role: "assistant",
         createdAt,
         streaming: false,

@@ -1,3 +1,6 @@
+import type { UiQuestion } from "./extensionUi";
+import type { VoicePeerMessage, VoiceViewMessage } from "./voice";
+
 export type ChatRole = "user" | "assistant" | "system";
 
 export type ToolStatus = "running" | "done" | "error";
@@ -26,11 +29,13 @@ export interface ToolCallPart {
 export interface TextPart {
   kind: "text";
   text: string;
+  textTruncated?: boolean;
 }
 
 export interface ThinkingPart {
   kind: "thinking";
   text: string;
+  textTruncated?: boolean;
   streaming?: boolean;
   startedAt?: number;
   endedAt?: number;
@@ -45,6 +50,8 @@ export interface ChatMessage {
   role: ChatRole;
   parts: MessagePart[];
   createdAt: number;
+  partOffset?: number;
+  partCount?: number;
   streaming?: boolean;
   /** Waiting to send until the current turn finishes. */
   queued?: boolean;
@@ -110,26 +117,48 @@ export interface FileSuggestItem {
   detail?: string;
 }
 
-/** Interactive question from omp `extension_ui_request` (select/confirm/input/editor). */
-export type UiQuestionMethod = "select" | "confirm" | "input" | "editor";
-
-export interface UiQuestion {
-  id: string;
-  method: UiQuestionMethod;
-  title?: string;
-  message?: string;
-  options?: string[];
-  placeholder?: string;
-  prefill?: string;
-  timeoutMs?: number;
-  createdAt: number;
+export interface AvailableCommand {
+  name: string;
+  source: string;
+  aliases?: string[];
+  description?: string;
+  input?: { hint?: string };
+  subcommands?: { name: string; description?: string; usage?: string }[];
 }
 
-export type HostToWebview =
+export interface QueueState {
+  steering: string[];
+  followUp: string[];
+  liveSteered: number;
+}
+
+export interface SessionScope { tabId: string; generation: number }
+export type TranscriptChange =
+  | { type: "messageStart" | "messageEnd"; message: ChatMessage }
+  | { type: "partDelta"; id: string; index: number; kind: "text" | "thinking"; delta: string }
+  | { type: "toolUpdate"; id: string; index: number; tool: ToolCallPart };
+export type SessionChange = TranscriptChange
+  | { type: "status" | "config" | "tabs" | "attachments" | "queue" | "commands" | "reset" };
+
+export type HostToWebview = VoiceViewMessage | (Partial<SessionScope> & (
+  | TranscriptChange
+  | { type: "messagePage"; message: ChatMessage }
+  | { type: "toolImage"; src: string; alt: string }
+  | { type: "notice"; severity: "info" | "warning" | "error"; text: string }
+  | { type: "extensionStatus"; items: string[]; below?: string[] }
+  | { type: "commands"; commands: AvailableCommand[] }
+  | { type: "queue"; queue: QueueState }
+  | { type: "prediction"; text: string; position: number; requestId: number; suggestion: string }
   | {
       type: "ready";
       status: SessionStatus;
       messages: ChatMessage[];
+      historyTruncated?: boolean;
+      commands: AvailableCommand[];
+      queue: QueueState;
+      extensionStatus: string[];
+      extensionStatusBelow?: string[];
+      wordPrediction: boolean;
       attachments: Attachment[];
       showThinking: boolean;
       showTerminal?: boolean;
@@ -139,7 +168,6 @@ export type HostToWebview =
       reasoningSupported?: boolean;
       advisorEnabled?: boolean;
       approvalMode?: string;
-      mode?: string;
       displayName?: string;
       contextUsage?: ContextUsage | null;
       tabs?: ChatTabInfo[];
@@ -152,6 +180,7 @@ export type HostToWebview =
   | { type: "error"; message: string }
   | {
       type: "config";
+      wordPrediction?: boolean;
       showThinking?: boolean;
       showTerminal?: boolean;
       showTools?: boolean;
@@ -160,7 +189,6 @@ export type HostToWebview =
       reasoningSupported?: boolean;
       advisorEnabled?: boolean;
       approvalMode?: string;
-      mode?: string;
       displayName?: string;
       contextUsage?: ContextUsage | null;
       tabs?: ChatTabInfo[];
@@ -171,13 +199,18 @@ export type HostToWebview =
   | { type: "tabs"; tabs: ChatTabInfo[]; activeTabId: string }
   | { type: "fileResults"; requestId: number; files: FileSuggestItem[] }
   | { type: "uiQuestion"; question: UiQuestion | null }
-  | { type: "composerPrefill"; text: string }
+  | { type: "composerPrefill"; text: string; append?: boolean }
   | { type: "inlineImage"; clientId?: string; attachment: Attachment }
-  | { type: "toggleCollapseAll"; expand?: boolean };
+  | { type: "toggleCollapseAll"; expand?: boolean }
+));
 
-export type WebviewToHost =
-  | { type: "ready" }
-  | { type: "send"; text: string }
+export type WebviewToHost = VoicePeerMessage | { type: "ready" } | (SessionScope & (
+  | { type: "send"; text: string; streamingBehavior?: "steer" | "followUp" }
+  | { type: "predictWord"; text: string; position: number; requestId: number }
+  | { type: "predictionFeedback"; text: string; position: number; suggestion: string; accepted: boolean }
+  | { type: "openToolResult"; id: string; toolId: string }
+  | { type: "openMessage"; id: string }
+  | { type: "messagePage"; id: string; endIndex: number }
   | { type: "stop" }
   | { type: "newChat" }
   | { type: "switchTab"; id: string }
@@ -185,13 +218,13 @@ export type WebviewToHost =
   | { type: "tabContextMenu"; id: string }
   | { type: "restart" }
   | { type: "history" }
+  | { type: "browseTranscript" }
   | { type: "moreMenu" }
   | { type: "pickModel" }
   | { type: "pickThinkingLevel" }
   | { type: "setThinkingLevel"; level: string }
   | { type: "toggleAdvisor" }
   | { type: "setApprovalMode"; mode: string }
-  | { type: "pickMode" }
   | { type: "showUsage" }
   | { type: "showTogglesMenu" }
   | { type: "toggleThinkingVisibility" }
@@ -216,21 +249,23 @@ export type WebviewToHost =
       language?: string;
     }
   | { type: "removeAttachment"; id: string }
-  | { type: "recallQueued"; id: string; text?: string }
-  | { type: "removeQueued"; id: string; text?: string }
+  | { type: "recallQueued" | "removeQueued" | "promoteQueued"; queue: "steering" | "followUp"; index: number; text: string }
   | { type: "copy"; text: string }
   | { type: "insert"; text: string }
   | { type: "openFile"; path: string; line?: number; endLine?: number }
   | { type: "openExternal"; url: string }
   | { type: "searchFiles"; query: string; requestId: number }
-  | { type: "runSlashCommand"; command: string; args?: string }
+  | { type: "runSlashCommand"; command: string; source: string; args?: string; streamingBehavior?: "steer" | "followUp" }
   | {
       type: "answerUiQuestion";
       id: string;
       confirmed?: boolean;
       value?: string;
       cancelled?: boolean;
-    };
+      answers?: unknown[];
+      data?: Record<string, unknown>;
+    }
+));
 
 export interface OmpRpcEvent {
   type: string;
@@ -251,17 +286,16 @@ export interface AssistantMessageEvent {
 export interface OmpClientOptions {
   ompPath: string;
   cwd: string;
+  workspaceTrusted: boolean;
+  freshSessionId?: string;
+  forkSessionId?: string;
+  profile?: string;
   model?: string;
   thinking?: string;
   approvalMode?: string;
   autoApprove?: boolean;
   continueLastSession?: boolean;
-  /** Resume a specific omp session id (takes precedence over --continue). */
+  /** Resume an exact saved OMP session. Never fall back to the latest session. */
   resumeSessionId?: string;
   extraArgs?: string[];
-  /**
-   * Absolute path to the omp extension that auto-generates session titles in
-   * RPC mode. Omit / undefined to leave title generation disabled.
-   */
-  titleExtensionPath?: string;
 }

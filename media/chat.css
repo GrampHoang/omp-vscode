@@ -2005,3 +2005,28 @@ button {
   color: var(--bg, #111);
   border-color: transparent;
 }
+
+.message-part { min-width: 0; max-width: 100%; }
+.message-part > .bubble { max-width: 100%; }
+.prediction-hint, .extension-status, .composer-notice {
+  color: var(--muted);
+  font-size: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 5rem;
+  overflow: auto;
+}
+.composer-notice[data-severity="error"] { color: var(--vscode-errorForeground); }
+.msg button[data-action="message-page"],
+.msg button[data-action="open-message"],
+.tool-body button {
+  align-self: flex-start;
+  color: var(--vscode-textLink-foreground);
+  background: transparent;
+  border: 0;
+  font: inherit;
+  cursor: pointer;
+  text-decoration: underline;
+}
+.ui-question-card { max-height: 45vh; overflow: auto; }
+.queue-item-main { min-width: 0; overflow-wrap: anywhere; }

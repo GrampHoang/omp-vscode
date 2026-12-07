@@ -5,11 +5,10 @@ import { type SessionIdStore, SessionManager } from "./sessionManager";
 import type {
   Attachment,
   ChatMessage,
-  ContextUsage,
   OmpClientOptions,
-  SessionModelInfo,
   SessionStatus,
-  UiQuestion,
+  OmpRpcEvent,
+  SessionChange,
 } from "./types";
 
 export interface ChatTabInfo {
@@ -22,6 +21,8 @@ export interface ChatTabInfo {
 export interface OpenSessionsState {
   sessionIds: string[];
   titles?: string[];
+  cwds?: string[];
+  pendingFiles?: (string | null)[];
   activeIndex: number;
 }
 
@@ -35,6 +36,7 @@ interface TabRecord {
   title: string;
   session: SessionManager;
   subscription: vscode.Disposable;
+  wireSubscription: vscode.Disposable;
 }
 
 function titleFromMessages(messages: ChatMessage[]): string | undefined {
@@ -57,7 +59,16 @@ export class TabManager {
   private readonly manualTitles = new Set<string>();
   private order: string[] = [];
   private activeId = "";
-  private readonly _onDidChange = new vscode.EventEmitter<void>();
+  private readonly _onDidChange = new vscode.EventEmitter<{
+    tabId: string;
+    change: SessionChange;
+  }>();
+  private readonly _onWireEvent = new vscode.EventEmitter<{
+    tabId: string;
+    session: SessionManager;
+    event: OmpRpcEvent;
+  }>();
+  readonly onWireEvent = this._onWireEvent.event;
   readonly onDidChange = this._onDidChange.event;
 
   constructor(
@@ -68,12 +79,18 @@ export class TabManager {
       .getConfiguration("ompChatExtend")
       .get<boolean>("continueLastSession", true);
     const saved = continueEnabled ? this.openSessionsStore?.get() : undefined;
-    const sessionIds = saved?.sessionIds?.filter((id) => Boolean(id?.trim())) ?? [];
+    const sessionIds = saved?.sessionIds ?? [];
 
     if (sessionIds.length > 0) {
       const titles = saved?.titles ?? [];
       for (let i = 0; i < sessionIds.length; i += 1) {
-        this.createTab(false, sessionIds[i].trim(), titles[i]);
+        this.createTab(
+          false,
+          sessionIds[i].trim() || undefined,
+          titles[i],
+          saved?.cwds?.[i],
+          saved?.pendingFiles?.[i] ?? undefined,
+        );
       }
       const activeIndex = Math.min(Math.max(saved?.activeIndex ?? 0, 0), this.order.length - 1);
       this.activeId = this.order[activeIndex] ?? this.order[0] ?? "";
@@ -86,7 +103,7 @@ export class TabManager {
   }
 
   private notify(): void {
-    this._onDidChange.fire();
+    this._onDidChange.fire({ tabId: this.activeId, change: { type: "reset" } });
   }
 
   private persistOpenSessions(): void {
@@ -94,18 +111,11 @@ export class TabManager {
       return;
     }
 
-    const entries = this.order
-      .map((tabId) => {
-        const sessionId = this.tabSessionIds.get(tabId)?.trim();
-        if (!sessionId) {
-          return undefined;
-        }
-        const title = this.tabTitles.get(tabId) ?? this.tabs.get(tabId)?.title;
-        return { tabId, sessionId, title };
-      })
-      .filter((entry): entry is { tabId: string; sessionId: string; title: string | undefined } =>
-        Boolean(entry),
-      );
+    const entries = this.order.map((tabId) => ({
+      tabId,
+      sessionId: this.tabSessionIds.get(tabId)?.trim() || "",
+      title: this.tabs.get(tabId)?.title,
+    }));
 
     if (entries.length === 0) {
       this.openSessionsStore.set({ sessionIds: [], titles: [], activeIndex: 0 });
@@ -119,6 +129,10 @@ export class TabManager {
 
     this.openSessionsStore.set({
       sessionIds: entries.map((entry) => entry.sessionId),
+      cwds: entries.map((entry) => this.tabs.get(entry.tabId)!.session.getWorkspaceCwdPath()),
+      pendingFiles: entries.map(
+        ({ tabId }) => this.tabs.get(tabId)?.session.getPendingSessionFile() ?? null,
+      ),
       titles: entries.map((entry) => entry.title ?? "New chat"),
       activeIndex,
     });
@@ -129,6 +143,16 @@ export class TabManager {
       get: () => this.tabSessionIds.get(tabId),
       set: (sessionId) => {
         const next = sessionId?.trim();
+        const previous = this.tabSessionIds.get(tabId);
+        if (previous && previous !== next) {
+          this.manualTitles.delete(tabId);
+          this.tabTitles.delete(tabId);
+          const tab = this.tabs.get(tabId);
+          if (tab) {
+            tab.title = "New chat";
+            this._onDidChange.fire({ tabId, change: { type: "tabs" } });
+          }
+        }
         if (next) {
           this.tabSessionIds.set(tabId, next);
         } else {
@@ -143,7 +167,8 @@ export class TabManager {
     const manual = this.manualTitles.has(tab.id) ? this.tabTitles.get(tab.id) : undefined;
     const agentTitle = tab.session.getSessionTitle();
     const saved = this.tabTitles.get(tab.id);
-    const fromMessages = titleFromMessages(tab.session.getMessages());
+    const fromMessages =
+      !manual && !agentTitle && !saved ? titleFromMessages(tab.session.getMessages()) : undefined;
     // Manual rename wins; else agent/omp title, then restored/history, then first prompt.
     const next = manual || agentTitle || saved || fromMessages || "New chat";
     if (tab.title !== next) {
@@ -165,22 +190,6 @@ export class TabManager {
     return this.activeId;
   }
 
-  getWorkspaceCwdPath(): string {
-    return this.getWorkspaceCwd();
-  }
-
-  /** omp session ids currently open in tabs */
-  getOpenOmpSessionIds(): Set<string> {
-    const ids = new Set<string>();
-    for (const sessionId of this.tabSessionIds.values()) {
-      const trimmed = sessionId?.trim();
-      if (trimmed) {
-        ids.add(trimmed);
-      }
-    }
-    return ids;
-  }
-
   findTabIdBySessionId(sessionId: string): string | undefined {
     const target = sessionId.trim();
     if (!target) {
@@ -199,7 +208,6 @@ export class TabManager {
       .map((id) => this.tabs.get(id))
       .filter((tab): tab is TabRecord => Boolean(tab))
       .map((tab) => {
-        this.syncTitle(tab);
         const status = tab.session.getStatus();
         return {
           id: tab.id,
@@ -210,6 +218,10 @@ export class TabManager {
       });
   }
 
+  getSession(id: string): SessionManager | undefined {
+    return this.tabs.get(id)?.session;
+  }
+
   active(): SessionManager {
     const tab = this.tabs.get(this.activeId);
     if (!tab) {
@@ -218,7 +230,13 @@ export class TabManager {
     return tab.session;
   }
 
-  createTab(activate = true, resumeSessionId?: string, title?: string): string {
+  createTab(
+    activate = true,
+    resumeSessionId?: string,
+    title?: string,
+    cwd = this.getWorkspaceCwd(),
+    pendingFile?: string,
+  ): string {
     const id = randomUUID();
     if (resumeSessionId?.trim()) {
       this.tabSessionIds.set(id, resumeSessionId.trim());
@@ -227,16 +245,33 @@ export class TabManager {
     if (initialTitle !== "New chat") {
       this.tabTitles.set(id, initialTitle);
     }
-    const session = new SessionManager(this.getWorkspaceCwd, this.makeSessionStore(id));
-    const subscription = session.onDidChange(() => {
+    const session = new SessionManager(() => cwd, this.makeSessionStore(id), pendingFile);
+    const wireSubscription = session.onWireEvent((event) =>
+      this._onWireEvent.fire({ tabId: id, session, event }),
+    );
+    let lastStatus = session.getStatus().state;
+    const subscription = session.onDidChange((change) => {
       const tab = this.tabs.get(id);
-      if (tab) {
+      if (!tab) return;
+      let stripChanged = false;
+      if (
+        change.type === "tabs" ||
+        change.type === "reset" ||
+        (change.type === "messageEnd" && change.message.role === "user")
+      ) {
+        const title = tab.title;
         this.syncTitle(tab);
+        stripChanged = title !== tab.title;
       }
-      // Only bubble UI updates for the active tab, plus tab title/status strip.
-      this.notify();
+      if (change.type === "status") {
+        const status = session.getStatus().state;
+        stripChanged = status !== lastStatus;
+        lastStatus = status;
+      }
+      if (change.type !== "tabs") this._onDidChange.fire({ tabId: id, change });
+      if (stripChanged) this._onDidChange.fire({ tabId: id, change: { type: "tabs" } });
     });
-    this.tabs.set(id, { id, title: initialTitle, session, subscription });
+    this.tabs.set(id, { id, title: initialTitle, session, subscription, wireSubscription });
     this.order.push(id);
     if (activate || !this.activeId) {
       this.activeId = id;
@@ -248,7 +283,6 @@ export class TabManager {
 
   async switchTab(id: string): Promise<void> {
     if (!this.tabs.has(id) || this.activeId === id) {
-      this.notify();
       return;
     }
     this.activeId = id;
@@ -267,8 +301,9 @@ export class TabManager {
       return;
     }
 
-    tab.subscription.dispose();
     await tab.session.dispose();
+    tab.subscription.dispose();
+    tab.wireSubscription.dispose();
     this.tabs.delete(id);
     this.tabSessionIds.delete(id);
     this.tabTitles.delete(id);
@@ -277,11 +312,7 @@ export class TabManager {
 
     if (this.order.length === 0) {
       this.activeId = "";
-      const nextId = this.createTab(true);
-      void this.tabs
-        .get(nextId)
-        ?.session.ensureStarted({ continueLastSession: false, resumeSessionId: undefined })
-        .catch(() => undefined);
+      this.createTab(true);
       return;
     }
 
@@ -295,26 +326,19 @@ export class TabManager {
     this.notify();
   }
 
-  async newChat(): Promise<void> {
-    const id = this.createTab(true);
-    void this.tabs
-      .get(id)
-      ?.session.ensureStarted({ continueLastSession: false, resumeSessionId: undefined })
-      .catch(() => undefined);
+  async newChat(cwd = this.getWorkspaceCwd()): Promise<void> {
+    const id = this.createTab(true, undefined, undefined, cwd);
+    await this.getSession(id)!.ensureStarted();
   }
 
-  /** Switch to an open tab for this omp session, or open a new tab that resumes it. */
-  async openHistorySession(sessionId: string, title?: string): Promise<void> {
-    const existing = this.findTabIdBySessionId(sessionId);
-    if (existing) {
-      await this.switchTab(existing);
-      return;
-    }
-    const id = this.createTab(true, sessionId, title);
-    void this.tabs
-      .get(id)
-      ?.session.ensureStarted({ continueLastSession: false, resumeSessionId: sessionId })
-      .catch(() => undefined);
+  /** Only called after explicit confirmation. OMP copies the selected journal under a fresh UUID. */
+  async forkHistorySession(
+    sessionId: string,
+    title?: string,
+    cwd = this.getWorkspaceCwd(),
+  ): Promise<void> {
+    const id = this.createTab(true, undefined, title, cwd);
+    await this.getSession(id)!.start(undefined, sessionId);
   }
 
   async restart(overrides?: Partial<OmpClientOptions>): Promise<void> {
@@ -325,23 +349,8 @@ export class TabManager {
     await this.active().ensureStarted();
   }
 
-  abort(): void {
-    this.active().abort();
-  }
-
-  async send(text: string): Promise<void> {
-    await this.active().send(text);
-  }
-
-  recallQueued(
-    id: string,
-    textHint?: string,
-  ): { text: string; attachments: Attachment[] } | undefined {
-    return this.active().recallQueued(id, textHint);
-  }
-
-  removeQueued(id: string, textHint?: string): boolean {
-    return this.active().removeQueued(id, textHint);
+  async abort(): Promise<void> {
+    await this.active().abort();
   }
 
   addAttachment(attachment: Omit<Attachment, "id"> & { id?: string }): Attachment {
@@ -352,20 +361,11 @@ export class TabManager {
     this.active().removeAttachment(id);
   }
 
-  getStatus(): SessionStatus {
-    return this.active().getStatus();
-  }
-
-  getMessages(): ChatMessage[] {
-    return this.active().getMessages();
-  }
-
   getTabTitle(id: string): string | undefined {
     const tab = this.tabs.get(id);
     if (!tab) {
       return undefined;
     }
-    this.syncTitle(tab);
     return tab.title;
   }
 
@@ -380,19 +380,8 @@ export class TabManager {
     this.tabTitles.set(id, next);
     this.manualTitles.add(id);
     this.persistOpenSessions();
-    this.notify();
+    this._onDidChange.fire({ tabId: id, change: { type: "tabs" } });
     return true;
-  }
-
-  /** Restart every open tab so settings like autoTitle take effect. */
-  async restartAll(): Promise<void> {
-    for (const id of [...this.order]) {
-      const tab = this.tabs.get(id);
-      if (!tab) {
-        continue;
-      }
-      await tab.session.restart();
-    }
   }
 
   getSessionIdForTab(id: string): string | undefined {
@@ -403,88 +392,15 @@ export class TabManager {
     return this.tabs.get(id)?.session.getSessionId();
   }
 
-  /** Load transcript for a specific tab without forcing it active. */
-  async getMessagesForTab(id: string): Promise<ChatMessage[] | undefined> {
-    const tab = this.tabs.get(id);
-    if (!tab) {
-      return undefined;
-    }
-    return tab.session.ensureMessagesLoaded();
-  }
-
   getAttachments(): Attachment[] {
     return this.active().getAttachments();
-  }
-
-  getUiQuestion(): UiQuestion | null {
-    return this.active().getUiQuestion();
-  }
-
-  answerUiQuestion(
-    id: string,
-    answer: { confirmed?: boolean; value?: string; cancelled?: boolean },
-  ): void {
-    this.active().answerUiQuestion(id, answer);
-  }
-
-  getContextUsage(): ContextUsage | null {
-    return this.active().getContextUsage();
-  }
-
-  getSessionModel(): SessionModelInfo | null {
-    return this.active().getSessionModel();
-  }
-
-  getModelLabel(): string {
-    return this.active().getModelLabel();
-  }
-
-  async setModel(provider: string, modelId: string): Promise<void> {
-    await this.active().setModel(provider, modelId);
-  }
-
-  getThinkingLevel(): string | undefined {
-    return this.active().getThinkingLevel();
-  }
-
-  isReasoningSupported(): boolean {
-    return this.active().isReasoningSupported();
   }
 
   async setThinkingLevel(level: string): Promise<void> {
     await this.active().setThinkingLevel(level);
   }
 
-  async cycleThinkingLevel(): Promise<string | null> {
-    return this.active().cycleThinkingLevel();
-  }
-
-  async getAvailableModels(): Promise<unknown[]> {
-    return this.active().getAvailableModels();
-  }
-  async exportHtml(): Promise<{ path: string }> {
-    return this.active().exportHtml();
-  }
-
-  async exportHtmlForTab(tabId: string): Promise<{ path: string }> {
-    const tab = this.tabs.get(tabId);
-    if (!tab) {
-      throw new Error(`Tab "${tabId}" not found`);
-    }
-    await tab.session.ensureStarted();
-    return tab.session.exportHtml();
-  }
-
-  async getSessionStats(): Promise<Record<string, unknown>> {
-    return this.active().getSessionStats();
-  }
-
-  async compact(): Promise<void> {
-    await this.active().compact();
-  }
-
-
-  isAdvisorEnabled(): boolean {
+  isAdvisorEnabled(): boolean | undefined {
     return this.active().isAdvisorEnabled();
   }
 
@@ -492,26 +408,21 @@ export class TabManager {
     await this.active().toggleAdvisor(target);
   }
 
-  async queryAdvisorStatus(): Promise<void> {
-    await this.active().queryAdvisorStatus();
-  }
-  async refreshSessionState(): Promise<void> {
-    await this.active().refreshSessionState();
-  }
-
   async dispose(): Promise<void> {
     this.persistOpenSessions();
     const all = [...this.tabs.values()];
+    for (const tab of all) {
+      await tab.session.dispose();
+      tab.subscription.dispose();
+      tab.wireSubscription.dispose();
+    }
     this.tabs.clear();
     this.tabSessionIds.clear();
     this.tabTitles.clear();
     this.manualTitles.clear();
     this.order = [];
     this.activeId = "";
-    for (const tab of all) {
-      tab.subscription.dispose();
-      await tab.session.dispose();
-    }
     this._onDidChange.dispose();
+    this._onWireEvent.dispose();
   }
 }

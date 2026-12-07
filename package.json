@@ -36,6 +36,13 @@
     "onCommand:ompChatExtend.attachTerminal"
   ],
   "main": "./dist/extension.js",
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false,
+      "description": "OMP can execute workspace tools and load project extensions. Trust the workspace to start it."
+    },
+    "virtualWorkspaces": false
+  },
   "contributes": {
     "viewsContainers": {
       "activitybar": [
@@ -56,6 +63,22 @@
       ]
     },
     "commands": [
+      {
+        "command": "ompChatExtend.operatorActions",
+        "title": "OMP: Operator Actions"
+      },
+      {
+        "command": "ompChatExtend.sessionActions",
+        "title": "OMP: Session Actions"
+      },
+      {
+        "command": "ompChatExtend.sessionHistory",
+        "title": "OMP: Session History and Branches"
+      },
+      {
+        "command": "ompChatExtend.voice",
+        "title": "OMP: Voice and Dictation"
+      },
       {
         "command": "ompChatExtend.open",
         "title": "OMP Extend: Open Chat",
@@ -186,6 +209,11 @@
           "default": "omp",
           "description": "Path to the omp executable."
         },
+        "ompChatExtend.profile": {
+          "type": "string",
+          "default": "",
+          "description": "Optional OMP profile for sessions and operator actions. A --profile in extraArgs takes precedence."
+        },
         "ompChatExtend.model": {
           "type": "string",
           "default": "",
@@ -212,6 +240,7 @@
           "enum": [
             "",
             "always-ask",
+            "always-ask-cached",
             "write",
             "yolo"
           ],
@@ -231,7 +260,7 @@
         "ompChatExtend.autoTitle": {
           "type": "boolean",
           "default": true,
-          "description": "Let omp generate a short session title after the first message (uses the tiny/smol title model). Shows on chat tabs and in history. Changing this offers a restart so open chats pick it up."
+          "description": "Ask OMP to name an unnamed chat after its first completed conversation turn, using its native /rename command and title model."
         },
         "ompChatExtend.extraArgs": {
           "type": "array",
@@ -239,17 +268,12 @@
             "type": "string"
           },
           "default": [],
-          "description": "Extra CLI args appended when spawning omp --mode rpc."
+          "description": "Extra launch arguments for the OMP session. Operator actions do not inherit session-only flags."
         },
-        "ompChatExtend.mode": {
-          "type": "string",
-          "enum": [
-            "Agent",
-            "Ask",
-            "Plan"
-          ],
-          "default": "Agent",
-          "description": "Chat mode shown in the Cursor-style composer."
+        "ompChatExtend.wordPrediction": {
+          "type": "boolean",
+          "default": false,
+          "description": "Ask the active OMP session for a word completion when typing pauses. May use OMP's configured prediction model."
         },
         "ompChatExtend.displayName": {
           "type": "string",
@@ -293,7 +317,8 @@
     ]
   },
   "scripts": {
-    "test": "node --test test/**/*.test.mjs",
+    "test": "node --test test/*.test.mjs",
+    "check:omp": "node scripts/check-omp-release.mjs",
     "vscode:prepublish": "npm run build",
     "build": "node esbuild.mjs",
     "watch": "node esbuild.mjs --watch",
@@ -304,6 +329,9 @@
     "lint:fix": "biome check --write .",
     "format": "biome format --write .",
     "format:check": "biome format ."
+  },
+  "dependencies": {
+    "parse5": "^7.3.0"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.5.5",

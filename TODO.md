@@ -1,107 +1,45 @@
-# OMP VS Code Extension Roadmap & TODO
+# OMP coverage, limits and VS Code opportunities
 
-This document tracks upcoming features, improvements, and backlog items for the **OMP Chat** extension.
+Baseline: [OMP v19.4.8](https://github.com/can1357/oh-my-pi/releases/tag/v19.4.8). See the [versioned OMP parity design](docs/superpowers/specs/2026-12-06-omp-feature-parity-design.md) for the full inventories: 78 RPC commands, 50 text-capable builtin primaries, 43 TUI-only primaries, 61 CLI primaries and 6 CLI aliases. These are inventory counts, **not** a count of native UI features. Runtime commands, models, tools and permissions depend on the connected process.
 
----
+## Supported surfaces
 
-## 📝 Changes Since v0.8.0 (Unreleased / Next Tag Prep)
+- **Session RPC:** dedicated trusted `rpc-ui` process, negotiated framing, scoped prompt/queue/abort lifecycle, model and thinking controls, stats, compaction, retry, histories, trees and labels. OMP owns identity, cost and durable storage. Neither a timed-out write nor a lease conflict is silently retried.
+- **Runtime catalog:** advertised builtins, installed skills, extensions, MCP prompts, custom and file commands go to OMP. The client does not crawl the skill directory. `/cd` is an upstream alias of `/move`; repeated `--skill` is a launch option, not a second skills engine.
+- **Working UI:** streaming messages, bounded tool summaries, full live output on request, composer drafts, opt-in prediction, terminal/editor context, native forms and approvals, provider account choices, subagents, BTW, goals, todos, voice and dictation.
+- **Operator workflows:** search **Operator Actions** by name, alias or effect. It distinguishes official one-shot commands, operations needing confirmation, and external workflows; it does not turn arbitrary text into a CLI invocation. Share is private to the initiating action. No updater, background benchmark or automatic publish.
 
-### 1. Native OMP RPC Integration
-- [x] **Native HTML Session Export (`export_html`):**
-  - Added `$(file-code) Export as HTML (Native OMP)...` to the chat tab context menu.
-  - Added `/export` slash command with composer autocomplete.
-  - Calls OMP's native RPC `{ type: "export_html" }` and prompts user with `[Open in Browser]` and `[Reveal in File Explorer]` action buttons.
-- [x] **Detailed Token & Dollar Spend Stats (`get_session_stats`):**
-  - Calling `/stats`, `/usage`, or clicking the context usage pill now queries OMP's native `{ type: "get_session_stats" }` RPC method.
-  - Displays a clean QuickPick modal with exact calculated dollar spend (`$0.042`), context window usage, input/output/reasoning tokens, cache read tokens saved, and message/tool call counts.
-- [x] **Direct Native Context Compaction (`compact`):**
-  - `/compact` now triggers OMP's native `{ type: "compact" }` RPC method directly instead of injecting a prompt message.
+## External or only partially representable
 
-### 2. State & Toggle Persistence Across Window Reloads
-- [x] **WorkspaceState Toggle Persistence:**
-  - Migrated `showThinking`, `showTools`, `showTerminal`, `approvalMode`, and `advisorEnabled` to VS Code `workspaceState`.
-  - Reloading VS Code or restarting the extension preserves the user's exact toggle preferences without writing anything to `.vscode/settings.json`.
+| Upstream surface | Boundary / available alternative |
+| --- | --- |
+| TUI extension component factories, keybindings, custom editors, headers, footers, renderers and completion providers | The wire carries structured questions/forms, status, text widgets, titles and tool results, not the component tree or raw terminal input. Use the TUI for its custom presentation. Scripts, remote images and executable form markup do not run in the sidebar. |
+| `/plan`, `/plan-review`, `/vibe`, `/loop`, `/pause`, `/schedule`, `/tan`, `/omfg` | These interactive controllers have no equivalent session RPC. No fake prompt, simulated timer, global pause or inferred approval. `/guided-goal` has an SDK helper in 19.4.7 but no RPC kickoff; **Goal** can set a native objective and budget directly. |
+| `/fork pane\|window\|tab`, `/record`, `play`, `clip`, native shells/PTY, Tern layouts | A VS Code view isn't a terminal pane, recording, playground or playback stream. Branch/fork uses OMP's durable entries. `/record` is **screen recording**, not dictation. Use the native terminal client for these interfaces. |
+| `/extensions` (`/status`), `/agents`, `/setup`, `/skills`, `/git`, `/debug`, `/cleanse`, `/secrets` | Matching safe CLI reports and explicit operations are in **Operator Actions**. This is not the TUI's effective agent control center, staging UI, interactive onboarding, per-session secret store or debugger. Secret input and raw credential extraction stay in the user's terminal. |
+| `/collab`, `/join`, `/leave`, `/hotkeys`, `/local`, `/open`, `/copy`, `/delete`, `/exit`, `/quit` | Use OMP for collaboration controllers, terminal shortcuts, session-local directories and deleting journals. The sidebar offers explicit inline editor/link, selection/code copy, full-transcript copy and tab close; these do not reproduce the TUI's selection algorithm or quit VS Code. |
+| TUI-only subactions of otherwise supported commands | Native text verbs remain native; the availability of `/advisor` does not export the `/advisor configure` overlay. Reloading commands/skills does not reload installed extension code: restart OMP for new extension hooks/tools. |
+| Saved transcript and tool artifacts | OMP pages from the oldest entry. Restoring the latest 80 articles can require reading the whole journal; this isn't repeated per token. Opening an evicted tool result fetches its native row. Uncorrelatable shell rows remain in **History → Messages**. A saved preview is text, not a loaded branch. |
+| Hardware, hosted services, credential challenges, long-running dashboards and benchmarks | Sign-in uses OMP; pre-URL secret questions and interactive MCP auth can require OMP's terminal. Live audio needs actual permissions and a provider; a remote OMP host's microphone is not the local device. No provider, audio device, credential broker or dashboard is emulated. |
+| VS Code web / untrusted workspace, arbitrary host tools/URI schemes | No local child process in a web-only extension host. Use a trusted local/remote Node extension host. The client advertises no generic VS Code command or filesystem execution capability. |
+| `omp browser-relay chill` (19.4.8) | This command restarts the user's browser to change its debugging session. Run it explicitly in a terminal; opening the operator picker never restarts the browser. |
 
-### 3. Composer & Layout Enhancements
-- [x] **Wired Header "New Session" (`+`) Button:** Attached missing click listener in `media/chat.js` so clicking `+` immediately opens a new chat tab.
-- [x] **Slash Command Autocomplete:** Added `/export` and `/stats` to composer `SLASH_COMMANDS` popover.
-- [x] **Balanced Prompt Bubble Styling:** Cleaned up user prompt bubble appearance with a subtle elevated background tint, soft ambient shadow, and balanced all-around border instead of an uneven thick left stripe.
+## Resource checks
 
-### 4. Bug Fixes & Rendering Isolation
-- [x] **Context Usage Circle Live Updates:** Fixed a bug where `contextUsage` was omitted from the webview's `{ type: "ready" }` state handler, causing the usage circle to freeze at 0%.
-- [x] **Thinking Block Codeblock Isolation:** Fixed an issue where triple backticks inside thoughts could break out of thinking folds. Inline `<think>` / `<thought>` blocks are now safely extracted and isolated into escaped `<pre class="thinking-body">` tags where code fences cannot leak or corrupt the conversation.
+With either 16 or 256 prior messages, the same 80 live updates used 8,241 serialized bytes at the provider boundary; hidden transcript traffic was zero. At 320×640 in Chromium the stream caused two transcript mutations in both cases (29 and 27 ms including two animation frames). A 2 MiB tool result produced a 2,129-byte tool update before its scope envelope, or a 3,453-byte initial sidebar snapshot. The collapsed card mounted seven descendant elements and no output body.
 
----
+Display limits: 80 prior articles, 48 parts per article page, 16,384 characters per text preview and 2,000 per tool summary. These are UI limits, not limits on OMP's stored transcript.
 
-## 🚀 Completed in v0.8.0 Fork & Live OMP Sync
+## Verified environments
 
-### 1. Independent Extension Fork & Identity Isolation
-- [x] **Separate Identity & Package:** Forked and packaged as `gramphoang.oh-my-pi-chat-extend` ("GramHoang OMP Chat Extend") with dedicated activity bar container (`OMP Extend`), commands (`ompChatExtend.*`), views, and separate storage to run side-by-side with upstream OMP Chat without conflicts.
+- On Linux, an isolated VS Code 1.149 Extension Development Host ran the official OMP 19.4.7 binary with a local, credential-free model fixture. An OMP extension form returned its keyboard-entered answer; OMP's read tool opened the right file in VS Code. Two used tabs had two live OMP processes. Hiding/revealing did not launch another. Reload released both old children, resumed only the active journal, and reopened the untouched tab under its original ID on demand. Restricted Mode blocked the chat before OMP started.
+- The standalone 19.4.8 release also passed native RPC negotiation, session, form and read-only operator probes. Its session-reported continue shortcuts drive the composer; raw form tables retain row or column labels without running source markup.
+- Real OMP probes exercised session recovery, lease/branch behavior, history/export, commands, settings, forms and the disabled-dictation refusal. Chromium exercised actual rendering and keyboard interactions. Tests did not publish a session, charge a model provider, revoke an account, install plugins or turn on a microphone. Windows process-tree cancellation was not exercised on a Windows host.
 
-### 2. Native OMP Synchronization (Decoupled from `settings.json`)
-- [x] **Zero `.vscode/settings.json` Writes:** Removed all writes and mandatory reads for `model`, `thinking`, `approvalMode`, and display toggles from `settings.json`.
-- [x] **Preserve OMP Global Config:** OMP launches with its native user defaults (`~/.omp/agent/config.yml`) without forced CLI flags.
-- [x] **Live Dynamic Model Switching:** Switched model live in active sessions using OMP RPC `set_model` (`{ type: "set_model", provider, modelId }`) without session restarts.
-- [x] **Live Thinking Level Switching:** Updated reasoning effort live using OMP RPC `set_thinking_level` and `cycle_thinking_level`.
-- [x] **RPC Available Models:** Implemented `get_available_models` via active RPC client.
+## VS Code ideas (not parity or shipped functionality)
 
-### 3. Live Turn Progress & Action Tracking (Codex-Style)
-- [x] **Live Elapsed Turn Timer:** Real-time ticker (`1s`, `2s`, ... `14s`, `1m 02s`) measuring total elapsed time for active assistant turns.
-- [x] **Active Step / Action Badge:** Dynamic badge displaying the last/current action (`Running bash: npm test`, `Thinking: <snippet>`, `Completed tool · next step...`, `Responding...`) so users always know the model is actively progressing through multi-step tasks.
-- [x] **Thinking Block Duration & Live Thought Preview:**
-  - Dynamic duration label: `Thinking for 12s` (live) and `Thought for 14s` (completed).
-  - Subtle one-line preview (`.thinking-preview`) in the collapsed summary showing the latest thought line in real time without needing to expand the card.
-
-### 4. Robust Markdown Fenced Codeblock Parsing
-- [x] **Fixed Inverted Backtick Bug:** Replaced naive `raw.split(/```/)` with a CommonMark-compliant line-anchored fence parser. Inline backticks in explanations no longer invert codeblocks or turn text like `or` into code.
-- [x] **Unclosed Streaming Blocks:** Code blocks in active streaming responses remain cleanly confined without corrupting subsequent text.
-
-### 5. Composer Action Bar & UI Density
-- [x] **Composer Layout in Narrow Viewports (<350px):**
-  - Right-side actions (`Send`, `Attach`, `Toggles`) locked with `flex-shrink: 0; margin-left: auto;` to prevent overflow clipping.
-  - Left-side pills wrap gracefully with tighter text ellipsis caps (70–80px).
-- [x] **Unified Dual-State Send/Stop Button:** Combined separate Send and Stop buttons into one adaptive control (Send `↑`, Stop `■`, Queue `+`).
-- [x] **Approval Modes Dropdown Popover:** Replaced dummy "Agent" pill with a functional approval mode popover (`YOLO`, `Write`, `Ask`).
-- [x] **Distinct User Prompt Styling:** Elevated prompt bubble contrast with left accent border (`border-left: 3px solid var(--link)`) and subtle tinting.
-
----
-
-## 🎯 Next Sprint Priorities
-
-### 1. Slash Commands & Skills Autocomplete
-- [ ] **`/resume [id]`:** Add `/resume` slash command to pick and resume past OMP sessions directly in the current chat tab (with QuickPick session search).
-- [ ] **`/skill:*` Autocomplete:** Expose all project skills (e.g. `/skill:brainstorming`, `/skill:test-driven-development`, `/skill:systematic-debugging`) in the composer's slash-command autocomplete menu.
-- [ ] **Native OMP Slash Commands:**
-  - [x] `/compact` — Trigger context compaction/summarization.
-  - [x] `/usage` — Detailed context usage report.
-  - [x] `/shake` — Shake and free soft memory.
-  - [x] `/export` — Export conversation thread to standalone HTML via native OMP RPC.
-  - [ ] `/share` — Create an end-to-end encrypted web share link.
-
-### 2. Multi-Window Session File Contention & Queue Freeze
-- [ ] **The Problem:** Running two sessions with `--continue` attaches both processes to the exact same `.jsonl` session file, triggering write contention retries where `agent_end` never fires and queued messages remain frozen.
-- [ ] **Session Isolation:** Ensure each window/tab generates an isolated session ID at startup rather than blindly sharing the latest global `--continue` target.
-- [ ] **Contention Auto-Fork:** Detect `Session persistence failed` notices on stderr and automatically fork the session to a fresh file to break the retry loop.
-- [ ] **Safety Settle Fallback:** Add a safety turn-settle timer (2–3s after text streaming completes) so queued follow-up prompts are never held hostage.
-
-### 3. Webview Freeze & VS Code Renderer Crash on Large Outputs
-- [ ] **The Problem:** Historical tool outputs in `sessionHistory.ts` have no character limit. Multi-megabyte raw text dumps trigger Chromium reflow freezes and VS Code "window not responding" crashes.
-- [ ] **Bounded Historical Previews:** Enforce a hard ceiling (e.g. max 1,000–2,000 characters) on historical tool output previews in `sessionHistory.ts`.
-- [ ] **Lazy-Mounted Tool Bodies:** Avoid injecting thousands of lines into the DOM for collapsed tool cards; mount full outputs only when explicitly expanded.
-
-### 4. Interactive File Diff & Review
-- [ ] **`[View Diff]` on Tool Cards:** Add an action button on file edit/write tool cards that opens VS Code's native side-by-side diff editor (`vscode.diff(originalUri, currentUri)`).
-- [ ] **Inline Syntax Highlighting:** Enhanced diff previews directly inside chat cards.
-## 💡 Backlog & Feature Suggestions
-
-### 8. Inline Turn Rollback ("Undo Changes")
-- [ ] **Undo Changes Button:** One-click revert on assistant turns to roll back all files modified in that specific turn to their pre-turn state.
-
-### 9. Pinned Context / Persistent File Bar
-- [ ] **Pinned Files Strip:** Allow pinning reference files (e.g. `@spec.md`, `@types.ts`) above the composer so they stay in context across all turns in the session without needing to re-attach them every prompt.
-
-### 10. Real-Time Token & Dollar Spend Tracker
-- [ ] **Detailed Cost Breakdown:** Expand the context usage ring in the composer to display exact dollar spend (`$0.042`) and cache hit metrics (`input`, `output`, `cache-read`) from OMP's pricing data.
-
-### 11. Conversation Rewind & Forking (`/rewind`, `/branch`)
-- [ ] **Fork from Turn:** Right-click or hover on past user prompts to fork into a new tab or branch the conversation from that exact point.
+- **Diff or Peek per tool:** open a side-by-side review when OMP supplies both real before/after contents. Never reconstruct a before-image from a filename.
+- **Pinned branches/subagents:** inspect a child alongside touched editor ranges, subscribing only while its panel is visible.
+- **Preview/pin context:** review exactly which unsaved ranges, diagnostics or terminal output enter the next prompt. Keep pinning explicit per session.
+- **Per-tab multi-root selection:** choose one workspace folder for process cwd, CLI actions, history and file navigation together.
+- **Turn rollback:** enable only with verified reversible edits and a conflict preview, not a blind revert of the user's working tree.

@@ -1,38 +1,54 @@
+import { randomBytes } from "node:crypto";
+import { realpath } from "node:fs/promises";
 import * as vscode from "vscode";
 import * as path from "path";
 import { AttachmentService } from "../omp/attachmentService";
-import { logError, logWarn, showErrorLog } from "../omp/errorLog";
-import { pickMode, pickModel } from "../omp/modelCatalog";
-import { formatSessionWhen, listOmpSessions } from "../omp/sessionCatalog";
-import { formatSessionPlainText, suggestExportFileName } from "../omp/sessionTranscript";
+import { logWarn, showErrorLog } from "../omp/errorLog";
+import { resolveSlashCommand } from "../omp/commandCatalog";
+import { ExtensionUi, type UiPresentation } from "../omp/extensionUi";
+import { projectAttachments, projectMessage, projectMessages } from "../omp/sessionHistory";
+import type { SessionManager } from "../omp/sessionManager";
+import { VoiceController } from "../omp/voice";
+import { captureHistory, isShareCommand } from "./historyActions";
+import { showOperatorActions } from "./operatorActions";
+import { runSessionAction, sessionNotice } from "./sessionActions";
 import type { TabManager } from "../omp/tabManager";
 import { showToolFileLog } from "../omp/toolFileLog";
-import type { FileSuggestItem, HostToWebview, WebviewToHost } from "../omp/types";
+import type { FileSuggestItem, HostToWebview, SessionChange, SessionScope, WebviewToHost } from "../omp/types";
+
+const localActions = ["new", "clear", "resume", "history", "tree", "branch", "rewind", "fork", "goal", "guided-goal", "queue", "hub", "subagents", "btw", "login", "logout", "live", "settings", "skills", "agents", "stop", "restart"];
 
 export class ChatViewProvider implements vscode.WebviewViewProvider {
   public static readonly viewType = "ompChatExtend.sidebar";
 
   private view?: vscode.WebviewView;
   private readonly disposables: vscode.Disposable[] = [];
-  private mode: string = "Agent";
+  private bound?: SessionScope;
+  private viewReady = false;
   private displayName: string = "";
-  private readonly attachments: AttachmentService;
+  private readonly interactions: ExtensionUi;
+  private readonly voices = new Map<string, VoiceController>();
+  private readonly extensionTitles = new Map<string, string>();
+  private readonly extensionStatus = new Map<string, Map<string, { text: string; below: boolean }>>();
+  private readonly pendingDrafts = new Map<string, { generation: number; text: string; append: boolean }>();
+  private readonly pendingFailures = new Map<string, { generation: number; text: string }>();
+  private prediction?: { tabId: string; generation: number; requestId: number; text: string; position: number; suggestion?: string };
+  private fileSearch?: vscode.CancellationTokenSource;
   private showThinking = true;
   private showTerminal = true;
   private showTools = true;
-  private approvalMode = "yolo";
+  private get wordPrediction(): boolean {
+    return vscode.workspace.getConfiguration("ompChatExtend").get<boolean>("wordPrediction", false);
+  }
 
   constructor(
     private readonly extensionUri: vscode.Uri,
     private readonly sessions: TabManager,
-    storageUri: vscode.Uri,
+    private readonly storageUri: vscode.Uri,
     private readonly workspaceState?: vscode.Memento,
   ) {
-    this.attachments = new AttachmentService(sessions, storageUri);
+    this.interactions = new ExtensionUi(id => sessions.getSession(id), event => this.present(event));
     this.displayName = this.resolveDisplayName();
-    this.mode =
-      this.workspaceState?.get<string>("ompChatExtend.mode") ??
-      (vscode.workspace.getConfiguration("ompChatExtend").get<string>("mode", "Agent") || "Agent");
     this.showThinking =
       this.workspaceState?.get<boolean>("ompChatExtend.showThinking") ??
       vscode.workspace.getConfiguration("ompChatExtend").get<boolean>("showThinking", true);
@@ -42,55 +58,46 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     this.showTools =
       this.workspaceState?.get<boolean>("ompChatExtend.showTools") ??
       vscode.workspace.getConfiguration("ompChatExtend").get<boolean>("showTools", true);
-    this.approvalMode =
-      this.workspaceState?.get<string>("ompChatExtend.approvalMode") ??
-      (vscode.workspace.getConfiguration("ompChatExtend").get<string>("approvalMode", "yolo") || "yolo");
-
-    const savedAdvisor = this.workspaceState?.get<boolean>("ompChatExtend.advisorEnabled");
-    if (savedAdvisor) {
-      void this.sessions.toggleAdvisor("on");
-    }
     this.disposables.push(
-      sessions.onDidChange(() => {
-        this.postState();
+      sessions.onDidChange(({ tabId, change }) => this.changed(tabId, change)),
+      sessions.onWireEvent(({ tabId, session, event }) => {
+        if (event.type === "connection_closed") {
+          this.interactions.clear(tabId);
+          this.voices.get(tabId)?.dispose();
+          this.voices.delete(tabId);
+          this.extensionStatus.delete(tabId);
+          this.extensionTitles.delete(tabId);
+          this.pendingDrafts.delete(tabId);
+          this.pendingFailures.delete(tabId);
+          return;
+        }
+        if (event.type === "extension_ui_request") {
+          this.interactions.onWireEvent(tabId, session.generation, event);
+        } else if (event.type.startsWith("dictation_") || event.type.startsWith("live_")) {
+          this.voices.get(tabId)?.handleEvent(event);
+        } else if (event.type === "command_output" || event.type === "notice" || (this.visible && tabId === sessions.getActiveId())) {
+          const notice = sessionNotice(event, session);
+          if (notice && this.visible && this.isOrigin({tabId, generation: session.generation})) this.post({ type: "notice", ...notice });
+          else if (notice?.severity === "error") this.pendingFailures.set(tabId, { generation: session.generation, text: notice.text });
+        }
       }),
     );
 
     this.disposables.push(
       vscode.workspace.onDidChangeConfiguration((e) => {
-        if (e.affectsConfiguration("ompChatExtend.autoTitle")) {
-          void this.onAutoTitleSettingChanged();
-        }
         if (
           e.affectsConfiguration("ompChatExtend.showThinking") ||
           e.affectsConfiguration("ompChatExtend.showTerminal") ||
           e.affectsConfiguration("ompChatExtend.showTools") ||
           e.affectsConfiguration("ompChatExtend.thinking") ||
           e.affectsConfiguration("ompChatExtend.model") ||
-          e.affectsConfiguration("ompChatExtend.mode")
+          e.affectsConfiguration("ompChatExtend.wordPrediction")
         ) {
-          if (e.affectsConfiguration("ompChatExtend.mode")) {
-            this.mode =
-              vscode.workspace.getConfiguration("ompChatExtend").get<string>("mode", "Agent") || "Agent";
-          }
-          this.post({
-            type: "config",
-            showThinking: vscode.workspace
-              .getConfiguration("ompChatExtend")
-              .get<boolean>("showThinking", true),
-            showTerminal: vscode.workspace
-              .getConfiguration("ompChatExtend")
-              .get<boolean>("showTerminal", true),
-            showTools: vscode.workspace
-              .getConfiguration("ompChatExtend")
-              .get<boolean>("showTools", true),
-            model: this.currentModelLabel(),
-            thinkingLevel: this.sessions.getThinkingLevel(),
-            reasoningSupported: this.sessions.isReasoningSupported(),
-            advisorEnabled: this.sessions.isAdvisorEnabled(),
-            mode: this.mode,
-            displayName: this.displayName,
-          });
+          const cfg = vscode.workspace.getConfiguration("ompChatExtend");
+          if (e.affectsConfiguration("ompChatExtend.showThinking")) this.showThinking = cfg.get("showThinking", true);
+          if (e.affectsConfiguration("ompChatExtend.showTerminal")) this.showTerminal = cfg.get("showTerminal", true);
+          if (e.affectsConfiguration("ompChatExtend.showTools")) this.showTools = cfg.get("showTools", true);
+          this.postConfig();
         }
       }),
     );
@@ -102,23 +109,48 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     _token: vscode.CancellationToken,
   ): void {
     this.view = webviewView;
+    this.viewReady = false;
+    this.bound = undefined;
     webviewView.webview.options = {
       enableScripts: true,
       localResourceRoots: [vscode.Uri.joinPath(this.extensionUri, "media")],
     };
     webviewView.webview.html = this.getHtml(webviewView.webview);
 
+    webviewView.onDidChangeVisibility(() => {
+      if (this.view !== webviewView) return;
+      this.prediction = undefined;
+      this.fileSearch?.cancel();
+      if (!this.visible) {
+        this.bound = undefined;
+        for (const voice of this.voices.values()) void voice.disconnect();
+        return;
+      }
+      const session = this.sessions.active();
+      this.postState();
+      if (vscode.workspace.isTrusted && session.getStatus().state === "stopped") {
+        void session.ensureStarted().catch(err => {
+          if (session === this.sessions.active()) this.post({ type: "error", message: String(err) });
+        });
+      }
+    });
     webviewView.webview.onDidReceiveMessage(async (raw: WebviewToHost) => {
+      if (this.view !== webviewView) return;
       try {
         await this.onMessage(raw);
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
-        this.post({ type: "error", message });
+        if (this.view === webviewView && (raw.type === "ready" || this.isOrigin(raw))) this.post({ type: "error", message });
       }
     });
 
     webviewView.onDidDispose(() => {
       if (this.view === webviewView) {
+        this.viewReady = false;
+        this.bound = undefined;
+        this.prediction = undefined;
+        this.fileSearch?.cancel();
+        for (const voice of this.voices.values()) void voice.disconnect();
         this.view = undefined;
       }
     });
@@ -126,7 +158,6 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
   async newChat(): Promise<void> {
     await this.sessions.newChat();
-    this.postState();
   }
 
   stop(): void {
@@ -135,68 +166,148 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
   async restart(): Promise<void> {
     await this.sessions.restart();
-    this.postState();
   }
 
   revealAttachments(): void {
-    this.postState();
+    if (this.visible) this.post({ type: "attachments", attachments: projectAttachments(this.sessions.getAttachments()) });
+  }
+
+  async attachEditor(kind: "current" | "selection"): Promise<void> {
+    if (await this.attachments().attachEditor(kind)) await vscode.commands.executeCommand("ompChatExtend.sidebar.focus");
   }
 
   async attachFiles(): Promise<void> {
-    await this.attachments.attachFiles();
+    await this.attachments().attachFiles();
     await vscode.commands.executeCommand("ompChatExtend.sidebar.focus");
-    this.postState();
   }
 
   async attachFolder(): Promise<void> {
-    await this.attachments.attachFolder();
+    await this.attachments().attachFolder();
     await vscode.commands.executeCommand("ompChatExtend.sidebar.focus");
-    this.postState();
   }
 
   async attachPaths(paths: string[]): Promise<void> {
-    await this.attachments.attachPaths(paths);
+    await this.attachments().attachPaths(paths);
     await vscode.commands.executeCommand("ompChatExtend.sidebar.focus");
-    this.postState();
   }
 
   async showAttachMenu(): Promise<void> {
-    await this.attachments.showAttachMenu();
+    await this.attachments().showAttachMenu();
     await vscode.commands.executeCommand("ompChatExtend.sidebar.focus");
-    this.postState();
   }
 
   async attachTerminal(): Promise<void> {
-    const attached = await this.attachments.attachTerminalOutput();
+    const attached = await this.attachments().attachTerminalOutput();
     if (!attached) {
       return;
     }
     await vscode.commands.executeCommand("ompChatExtend.sidebar.focus");
-    this.postState();
+  }
+
+  private attachments(session = this.sessions.active()): AttachmentService {
+    const generation = session.generation;
+    return new AttachmentService({
+      addAttachment: item => {
+        if (!vscode.workspace.isTrusted || session.generation !== generation) throw new Error("The attachment's original session changed.");
+        return session.addAttachment(item);
+      },
+    }, this.storageUri);
+  }
+
+  private get visible(): boolean {
+    return this.viewReady && this.view?.visible === true;
+  }
+
+  private isOrigin(scope: SessionScope): boolean {
+    return this.sessions.getActiveId() === scope.tabId &&
+      this.sessions.getSession(scope.tabId)?.generation === scope.generation;
   }
 
   private async onMessage(msg: WebviewToHost): Promise<void> {
+    if (!msg || typeof msg !== "object" || this.view === undefined) return;
+    if (msg.type === "ready") {
+      this.viewReady = true;
+      if (!this.visible) return;
+      this.postState();
+      if (!vscode.workspace.isTrusted) throw new Error("Trust this workspace to start OMP.");
+      await this.sessions.ensureStarted();
+      return;
+    }
+    if (!vscode.workspace.isTrusted) throw new Error("Trust this workspace to use OMP.");
+    if (msg.type === "voicePeer") {
+      if (this.sessions.getSession(msg.tabId)?.generation === msg.generation) {
+        await this.voices.get(msg.tabId)?.handleMessage(msg);
+      }
+      return;
+    }
+    if (!this.visible || !this.isOrigin(msg)) return;
+    const session = this.sessions.active();
     switch (msg.type) {
-      case "ready":
-        this.postState();
-        void this.sessions.ensureStarted().catch((err) => {
-          const message = err instanceof Error ? err.message : String(err);
-          logError("Failed to start omp session from webview ready", err);
-          this.post({ type: "error", message });
-        });
-        break;
       case "send": {
-        const text = (msg.text || "").trim();
-        if (text.startsWith("/")) {
-          const parts = text.slice(1).split(/\s+/);
-          const cmd = (parts[0] || "").toLowerCase();
-          const args = parts.slice(1).join(" ");
-          if (this.isSlashCommand(cmd)) {
-            await this.runSlashCommand(cmd, args);
-            break;
+        if (typeof msg.text !== "string") break;
+        if (msg.text.trimStart().startsWith("/")) await this.slash(session, msg.tabId, msg.text, undefined, msg.streamingBehavior);
+        else await session.send(msg.text, msg.streamingBehavior);
+        break;
+      }
+      case "predictWord": {
+        if (!this.wordPrediction || typeof msg.text !== "string" || msg.text.length > 16_384 ||
+          !Number.isInteger(msg.position) || msg.position < 0 || msg.position > msg.text.length || !Number.isSafeInteger(msg.requestId)) break;
+        const pending = { tabId: msg.tabId, generation: msg.generation, text: msg.text, position: msg.position, requestId: msg.requestId };
+        this.prediction = pending;
+        const { suffix } = await session.call<{ suffix: string | null }>({ type: "predict_word", text: msg.text, cursor: msg.position });
+        if (this.prediction === pending && this.visible && this.isOrigin(msg) && this.wordPrediction && suffix) {
+          this.prediction = { ...pending, suggestion: suffix };
+          this.post({ type: "prediction", ...pending, suggestion: suffix });
+        }
+        break;
+      }
+      case "predictionFeedback": {
+        const p = this.prediction;
+        if (p?.suggestion && this.isOrigin(p) && p.suggestion === msg.suggestion && p.text === msg.text &&
+          p.position === msg.position && typeof msg.accepted === "boolean") {
+          this.prediction = undefined;
+          await session.call({ type: "predict_word_feedback", text: p.text, cursor: p.position, suggestion: p.suggestion, accepted: msg.accepted });
+        }
+        break;
+      }
+      case "messagePage": {
+        const m = session.getMessages().find(item => item.id === msg.id);
+        if (m && Number.isSafeInteger(msg.endIndex) && msg.endIndex > 0) this.post({ type: "messagePage", message: projectMessage(m, msg.endIndex) });
+        break;
+      }
+      case "openMessage":
+      case "openToolResult": {
+        const m = session.getMessages().find(item => item.id === msg.id);
+        if (!m) throw new Error("This message is outside the loaded window. Open it in Session History.");
+        const value = msg.type === "openToolResult" ? await session.getToolResult(msg.id, msg.toolId)
+          : m.parts.flatMap(p => p.kind === "text" ? [this.showThinking ? p.text : p.text.replace(/<(think|thought)>[\s\S]*?(?:<\/\1>|$)/gi, "")] :
+              p.kind === "thinking" && this.showThinking ? [p.text] : []).join("\n\n");
+        if (!this.isOrigin(msg) || !this.visible) break;
+        if (value == null) throw new Error("This output is no longer in the live window. Use Session History or its OMP spill reference.");
+        const blocks: unknown = Array.isArray(value) ? value : typeof value === "object" && "content" in value ? value.content : undefined;
+        if (Array.isArray(blocks)) {
+          const images = blocks.filter((b): b is { type: "image"; mimeType: string; data: string } =>
+            b?.type === "image" && /^image\/(?:png|jpeg|webp|gif|bmp)$/.test(b.mimeType) &&
+            typeof b.data === "string" && b.data.length > 0 && b.data.length <= 4 * 1024 * 1024);
+          if (images.length) {
+            const choices = images.map((image, i) => ({ label: `Preview image ${i + 1}`, description: image.mimeType, image }));
+            const picked = blocks.length === 1 ? choices[0] : await vscode.window.showQuickPick<{ label: string; image?: (typeof images)[number] }>([
+              ...choices, { label: "Open complete result as text" },
+            ], { title: "OMP tool result" });
+            if (!picked || !this.visible || !this.isOrigin(msg)) break;
+            if (picked.image) {
+              const { data, mimeType } = picked.image;
+              this.post({ type: "toolImage", src: `data:${mimeType};base64,${data}`, alt: picked.label });
+              break;
+            }
           }
         }
-        await this.sessions.send(msg.text);
+        const content = typeof value === "string" ? value : JSON.stringify(value, function(key, field) {
+          return key === "data" && this?.type === "image" && typeof field === "string"
+            ? `[${this.mimeType || "image"}; ${field.length} base64 characters omitted]` : field;
+        }, 2);
+        const doc = await vscode.workspace.openTextDocument({ content, language: "plaintext" });
+        if (this.isOrigin(msg)) await vscode.window.showTextDocument(doc, { preview: true });
         break;
       }
       case "stop":
@@ -204,15 +315,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         break;
       case "newChat":
         await this.sessions.newChat();
-        this.postState();
         break;
       case "switchTab":
         await this.sessions.switchTab(msg.id);
-        this.postState();
         break;
       case "closeTab":
         await this.sessions.closeTab(msg.id);
-        this.postState();
         break;
       case "tabContextMenu":
         await this.showTabContextMenu(msg.id);
@@ -221,34 +329,33 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         await this.sessions.restart();
         break;
       case "history":
-        await this.showTabPicker();
+        await this.historyActions("saved", msg.tabId);
+        break;
+      case "browseTranscript":
+        await this.history(msg.tabId)?.run("pages");
         break;
       case "moreMenu":
         await this.showMoreMenu();
         break;
       case "pickModel":
-        await this.pickModelAndApply();
+        await this.sessionActions("model");
         break;
       case "pickThinkingLevel":
-        await this.pickThinkingLevelAndApply();
+        await this.sessionActions("thinking");
         break;
       case "setThinkingLevel":
         await this.sessions.setThinkingLevel(msg.level || "");
-        this.postState();
         break;
       case "setApprovalMode":
-        this.approvalMode = msg.mode || "yolo";
-        void this.workspaceState?.update("ompChatExtend.approvalMode", this.approvalMode);
-        await this.sessions.restart({ approvalMode: this.approvalMode });
-        this.postState();
+        if (!["always-ask", "always-ask-cached", "write", "yolo"].includes(msg.mode)) throw new Error("Unknown OMP approval mode.");
+        if (msg.mode === "yolo" && await vscode.window.showWarningMessage("Allow OMP tools without asking in this session?", { modal: true }, "Allow") !== "Allow") break;
+        if (this.isOrigin(msg)) await session.restart({ approvalMode: msg.mode });
         break;
       case "toggleAdvisor":
         await this.sessions.toggleAdvisor();
-        void this.workspaceState?.update("ompChatExtend.advisorEnabled", this.sessions.isAdvisorEnabled());
-        this.postState();
         break;
       case "showUsage": {
-        await this.showUsageReport();
+        await this.sessionActions("session-stats");
         break;
       }
       case "showTogglesMenu":
@@ -275,39 +382,50 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       case "attachTerminal":
         await this.attachTerminal();
         break;
-      case "attachPaths":
-        await this.attachments.attachPaths(msg.paths || []);
-        this.postState();
+      case "attachPaths": {
+        if (!Array.isArray(msg.paths)) break;
+        const attachments = this.attachments(session);
+        for (const item of msg.paths) {
+          const uri = await this.resolveWorkspaceUri(item, session);
+          if (session.generation !== msg.generation) return;
+          if (uri) await attachments.attachFsPath(uri.fsPath);
+        }
         break;
+      }
       case "attachImage": {
-        const attachment = await this.attachments.attachImageBase64(msg);
+        const attachment = await this.attachments(session).attachImageBase64(msg);
+        if (!this.visible || !this.isOrigin(msg)) return;
         this.post({
           type: "inlineImage",
+          tabId: msg.tabId, generation: msg.generation,
           clientId: typeof msg.clientId === "string" ? msg.clientId : undefined,
-          attachment,
+          attachment: projectAttachments([attachment])[0],
         });
-        this.postState();
         break;
       }
       case "attachTextFile":
-        await this.attachments.attachTextFile(msg);
-        this.postState();
+        await this.attachments(session).attachTextFile(msg);
         break;
       case "removeAttachment":
         this.sessions.removeAttachment(msg.id);
         break;
+      case "promoteQueued":
+        if (msg.queue === "followUp") await session.promoteQueued(msg.index, msg.text);
+        break;
+      case "removeQueued":
       case "recallQueued": {
-        const recalled = this.sessions.recallQueued(msg.id, msg.text);
-        if (recalled) {
-          this.post({ type: "composerPrefill", text: recalled.text });
+        if ((msg.queue !== "steering" && msg.queue !== "followUp") || !Number.isSafeInteger(msg.index) || typeof msg.text !== "string") break;
+        const result = await session.removeQueued(msg.queue, msg.index, msg.text);
+        if (msg.type === "recallQueued" && result.removed && session.generation === msg.generation) {
+          const attachments = this.attachments(session);
+          this.draft(msg.tabId, msg.generation, msg.text, true);
+          for (const image of result.images ?? []) {
+            await attachments.attachImageBase64({ name: "queue-image", mimeType: image.mimeType, base64: image.data });
+          }
+          if (result.imagesDropped) void vscode.window.showWarningMessage("OMP removed the message but could not restore every attached image.");
         }
-        this.postState();
         break;
       }
-      case "removeQueued":
-        this.sessions.removeQueued(msg.id, msg.text);
-        this.postState();
-        break;
       case "copy":
         await vscode.env.clipboard.writeText(msg.text);
         vscode.window.setStatusBarMessage("Copied to clipboard", 1500);
@@ -324,42 +442,33 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         break;
       }
       case "openExternal": {
-        const raw = String(msg.url || "").trim();
-        if (!raw) break;
-        try {
-          if (
-            /^[A-Za-z]:\\/.test(raw) ||
-            raw.startsWith("/") ||
-            raw.startsWith("./") ||
-            raw.startsWith("../")
-          ) {
-            const uri = vscode.Uri.file(raw);
-            await vscode.commands.executeCommand("vscode.open", uri);
-          } else {
-            await vscode.env.openExternal(vscode.Uri.parse(raw));
-          }
-        } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
-          logWarn(`Could not open link: ${raw}`, err);
-          vscode.window.showWarningMessage(`Could not open link: ${message}`);
+        const url = this.webUrl(msg.url);
+        if (url) await vscode.env.openExternal(url);
+        else {
+          const uri = await this.resolveWorkspaceUri(msg.url, session);
+          if (!this.isOrigin(msg)) return;
+          if (!uri) throw new Error("Only web links and files in this workspace can be opened.");
+          await vscode.commands.executeCommand("vscode.open", uri);
         }
         break;
       }
       case "searchFiles":
-        await this.searchFiles(msg.query || "", msg.requestId);
+        if (typeof msg.query === "string" && msg.query.length <= 1024 && Number.isSafeInteger(msg.requestId)) await this.searchFiles(msg);
         break;
       case "runSlashCommand":
-        await this.runSlashCommand(msg.command, msg.args);
+        if (typeof msg.command === "string" && typeof msg.source === "string") {
+          const name = msg.command.replace(/^\//, "");
+          await this.slash(session, msg.tabId, `/${name}${msg.args ? ` ${msg.args}` : ""}`, { name, source: msg.source }, msg.streamingBehavior);
+        }
         break;
-      case "answerUiQuestion":
-        this.sessions.answerUiQuestion(msg.id, {
-          confirmed: msg.confirmed,
-          value: msg.value,
-          cancelled: msg.cancelled,
-        });
+      case "answerUiQuestion": {
+        const { id, tabId, generation, type: _type, ...answer } = msg;
+        this.interactions.answer(tabId, generation, id, answer);
         break;
+      }
       case "openFile": {
-        const uri = this.resolveWorkspaceUri(msg.path);
+        const uri = await this.resolveWorkspaceUri(msg.path, session);
+        if (!this.isOrigin(msg)) return;
         if (!uri) {
           vscode.window.showWarningMessage(`Could not open ${msg.path}`);
           break;
@@ -372,6 +481,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             break;
           }
           const doc = await vscode.workspace.openTextDocument(uri);
+          if (!this.isOrigin(msg)) return;
           const editor = await vscode.window.showTextDocument(doc, { preview: false });
           const line =
             typeof msg.line === "number" && msg.line >= 1 ? Math.floor(msg.line) : undefined;
@@ -401,44 +511,33 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
   }
 
-  private resolveWorkspaceUri(pathValue: string): vscode.Uri | undefined {
-    let value = String(pathValue || "").trim();
-    if (!value) {
-      return undefined;
-    }
-    if (value.startsWith("file://")) {
-      try {
-        return vscode.Uri.parse(value);
-      } catch {
-        value = value.slice("file://".length);
-        try {
-          value = decodeURIComponent(value);
-        } catch {
-          // keep sliced value
-        }
-        if (/^\/[A-Za-z]:/.test(value)) {
-          value = value.slice(1);
-        }
-      }
-    }
-    if (value.startsWith("~/")) {
-      const home = process.env.HOME || process.env.USERPROFILE;
-      if (home) {
-        value = `${home}/${value.slice(2)}`;
-      }
-    }
-    if (value.startsWith("/") || /^[A-Za-z]:[\\/]/.test(value)) {
-      return vscode.Uri.file(value);
-    }
-    const folder = vscode.workspace.workspaceFolders?.[0];
-    if (!folder) {
-      return undefined;
-    }
-    return vscode.Uri.joinPath(folder.uri, value);
+  private webUrl(raw: unknown): vscode.Uri | undefined {
+    if (typeof raw !== "string") return;
+    try {
+      const url = new URL(raw);
+      if (!["https:", "http:"].includes(url.protocol) || url.username || url.password) return;
+      return vscode.Uri.parse(url.href);
+    } catch { return; }
   }
 
-  private currentModelLabel(): string {
-    return this.sessions.getModelLabel();
+  private async resolveWorkspaceUri(raw: unknown, session: SessionManager): Promise<vscode.Uri | undefined> {
+    if (typeof raw !== "string" || !raw.trim() || raw.includes("\0")) return;
+    if (/^[a-z][a-z\d+.-]*:/i.test(raw) && !/^file:\/\//i.test(raw) && !/^[A-Z]:[\\/]/i.test(raw)) return;
+    const cwd = session.getWorkspaceCwdPath();
+    const file = raw.startsWith("file://") ? vscode.Uri.parse(raw).fsPath : path.resolve(cwd, raw);
+    try {
+      const canonical = await realpath(file);
+      // A session can move outside the trusted VS Code folders. Its new cwd resolves
+      // relative references but grants no new filesystem access to the webview.
+      for (const { uri } of vscode.workspace.workspaceFolders ?? []) {
+        const root = await realpath(uri.fsPath);
+        const rel = path.relative(root, canonical);
+        if (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)) {
+          return uri.with({ path: vscode.Uri.file(canonical).path });
+        }
+      }
+      if (session.getAttachments().some(a => a.fsPath === canonical)) return vscode.Uri.file(canonical);
+    } catch { return; }
   }
 
   private resolveDisplayName(): string {
@@ -454,31 +553,145 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     return user.charAt(0).toUpperCase() + user.slice(1);
   }
 
+  private settings() {
+    const session = this.sessions.active();
+    return {
+      showThinking: this.showThinking, showTerminal: this.showTerminal, showTools: this.showTools,
+      model: session.getModelLabel(), thinkingLevel: session.getThinkingLevel(), reasoningSupported: session.isReasoningSupported(),
+      advisorEnabled: session.isAdvisorEnabled(), approvalMode: session.getApprovalMode(),
+      displayName: this.displayName, wordPrediction: this.wordPrediction, contextUsage: session.getContextUsage(),
+    };
+  }
+
+  private postConfig(): void {
+    if (this.visible) this.post({ type: "config", ...this.settings() });
+  }
+
+  private statusLines(tabId: string) {
+    const above: string[] = [], below: string[] = [];
+    this.extensionStatus.get(tabId)?.forEach(item => (item.below ? below : above).push(item.text));
+    return { above, below };
+  }
+
   private postState(): void {
-    this.post({
-      type: "ready",
-      status: this.sessions.getStatus(),
-      messages: this.sessions.getMessages(),
-      attachments: this.sessions.getAttachments(),
-      showThinking: this.showThinking,
-      showTerminal: this.showTerminal,
-      showTools: this.showTools,
-      model: this.currentModelLabel(),
-      thinkingLevel: this.sessions.getThinkingLevel(),
-      reasoningSupported: this.sessions.isReasoningSupported(),
-      advisorEnabled: this.sessions.isAdvisorEnabled(),
-      approvalMode: this.approvalMode,
-      mode: this.mode,
-      displayName: this.displayName,
-      contextUsage: this.sessions.getContextUsage(),
-      tabs: this.sessions.getTabs(),
-      activeTabId: this.sessions.getActiveId(),
-      uiQuestion: this.sessions.getUiQuestion(),
-    });
+    if (!this.visible) return;
+    const tabId = this.sessions.getActiveId();
+    const session = this.sessions.active();
+    const generation = session.generation;
+    this.bound = { tabId, generation };
+    this.view!.description = this.extensionTitles.get(tabId);
+    const history = session.getMessages();
+    const messages = projectMessages(history);
+    const { above, below } = this.statusLines(tabId);
+    this.post({ type: "ready", ...this.bound, ...this.settings(), activeTabId: tabId, tabs: this.sessions.getTabs(),
+      status: session.getStatus(), messages, historyTruncated: history.length > messages.length || session.hasEarlierHistory(), attachments: projectAttachments(session.getAttachments()),
+      commands: this.commandsFor(session), queue: session.getQueue(), uiQuestion: this.interactions.current(tabId, generation),
+      extensionStatus: above, extensionStatusBelow: below });
+    const failure = this.pendingFailures.get(tabId);
+    if (failure) {
+      this.pendingFailures.delete(tabId);
+      if (failure.generation === generation) this.post({ type: "notice", severity: "error", text: failure.text });
+    }
+    const pending = this.pendingDrafts.get(tabId);
+    if (pending) {
+      this.pendingDrafts.delete(tabId);
+      if (pending.generation === generation) this.draft(tabId, generation, pending.text, pending.append);
+    }
+    this.voices.get(tabId)?.reveal();
+  }
+
+  private commandsFor(session: SessionManager) {
+    const commands = session.getCommands();
+    const names = new Set(commands.flatMap(c => [c.name, ...c.aliases ?? []]));
+    return [...commands, ...localActions.filter(name => !names.has(name)).map(name => ({ name, source: "vscode" }))];
+  }
+
+  private changed(tabId: string, change: SessionChange): void {
+    if (!this.visible) return;
+    const active = this.sessions.getActiveId();
+    const session = this.sessions.active();
+    if (!this.bound || this.bound.tabId !== active || this.bound.generation !== session.generation) {
+      this.prediction = undefined;
+      this.fileSearch?.cancel();
+      this.postState();
+      return;
+    }
+    if (change.type === "tabs") { this.post({ type: "tabs", activeTabId: active, tabs: this.sessions.getTabs() }); return; }
+    if (tabId !== active) return;
+    switch (change.type) {
+      case "reset": this.postState(); break;
+      case "messageStart": case "messageEnd": case "toolUpdate": this.post(change); break;
+      case "partDelta": this.post(change.delta.length > 16_384 ? { ...change, delta: change.delta.slice(0, 16_384) } : change); break;
+      case "config": this.postConfig(); break;
+      case "status": this.post({ type: "status", status: session.getStatus() }); break;
+      case "queue": this.post({ type: "queue", queue: session.getQueue() }); break;
+      case "commands": this.post({ type: "commands", commands: this.commandsFor(session) }); break;
+      case "attachments": this.post({ type: "attachments", attachments: projectAttachments(session.getAttachments()) }); break;
+    }
   }
 
   private post(message: HostToWebview): void {
-    void this.view?.webview.postMessage(message);
+    if (this.visible) void this.view!.webview.postMessage({ ...this.bound, ...message });
+  }
+
+  private draft(tabId: string, generation: number, text: string, append = false): void {
+    if (this.sessions.getSession(tabId)?.generation !== generation) return;
+    if (this.visible && this.isOrigin({ tabId, generation })) {
+      this.post({ type: "composerPrefill", tabId, generation, text, append });
+    } else {
+      const old = this.pendingDrafts.get(tabId);
+      const merge = append && old?.generation === generation;
+      this.pendingDrafts.set(tabId, { generation, text: merge ? `${old.text}\n${text}` : text, append: merge ? old.append : append });
+    }
+  }
+
+  private present(e: UiPresentation): void {
+    const { tabId, generation } = e;
+    const active = this.isOrigin(e);
+    switch (e.type) {
+      case "uiQuestion": if (active) this.post({ type: "uiQuestion", question: e.question }); break;
+      case "set_editor_text": this.draft(tabId, generation, e.text); break;
+      case "setTitle": {
+        const title = e.title?.slice(0, 256);
+        if (title) this.extensionTitles.set(tabId, title); else this.extensionTitles.delete(tabId);
+        if (active && this.view) this.view.description = title;
+        break;
+      }
+      case "setStatus": case "setWidget": {
+        const statuses = this.extensionStatus.get(tabId) ?? new Map<string, { text: string; below: boolean }>();
+        const key = e.type === "setStatus" ? `status:${e.statusKey}` : `widget:${e.widgetKey}`;
+        let text = e.type === "setStatus" ? e.statusText?.slice(0, 2000) ?? "" : "";
+        if (e.type === "setWidget") {
+          for (const line of e.widgetLines ?? []) {
+            if (text.length >= 2000) break;
+            text += (text ? "\n" : "") + line.slice(0, 2000 - text.length);
+          }
+        }
+        if (text) {
+          if (!statuses.has(key) && statuses.size >= 24) statuses.delete(statuses.keys().next().value!);
+          statuses.set(key, { text: text.slice(0, 2000), below: e.type === "setWidget" && e.widgetPlacement === "belowEditor" });
+        } else statuses.delete(key);
+        this.extensionStatus.set(tabId, statuses);
+        if (active) {
+          const { above, below } = this.statusLines(tabId);
+          this.post({ type: "extensionStatus", items: above, below });
+        }
+        break;
+      }
+      case "notify":
+        if (active && this.visible) this.post({ type: "notice", severity: e.notifyType === "error" ? "error" : e.notifyType === "warning" ? "warning" : "info", text: e.message });
+        else void vscode.window.showInformationMessage(e.message);
+        break;
+      case "open_url": {
+        const url = this.webUrl(e.url);
+        if (!url || !active) break;
+        void vscode.window.showInformationMessage(`OMP wants to open ${url.authority}.`, { modal: true, detail: e.instructions }, "Open").then(choice => {
+          if (choice === "Open" && this.isOrigin(e) && vscode.workspace.isTrusted) return vscode.env.openExternal(url);
+          return false;
+        });
+        break;
+      }
+    }
   }
 
   private getHtml(webview: vscode.Webview): string {
@@ -488,7 +701,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     const scriptUri = webview.asWebviewUri(
       vscode.Uri.joinPath(this.extensionUri, "media", "chat.js"),
     );
-    const nonce = String(Date.now());
+    const formUri = webview.asWebviewUri(vscode.Uri.joinPath(this.extensionUri, "media", "omp-form.js"));
+    const voiceUri = webview.asWebviewUri(vscode.Uri.joinPath(this.extensionUri, "media", "omp-voice.js"));
+    const nonce = randomBytes(18).toString("base64");
 
     return `<!DOCTYPE html>
 <html lang="en">
@@ -532,6 +747,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
     <div id="activeQuestion" class="active-question" hidden></div>
     <div id="uiQuestion" class="ui-question" hidden></div>
+    <div id="voice-status"></div>
 
     <main id="messages" class="messages"></main>
 
@@ -617,8 +833,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
               <span id="thinkingLabel" class="pill-label">Thinking</span>
               <span class="chev">▾</span>
             </button>
-            <button id="approvalBtn" class="pill" title="Approval mode (YOLO, Write, Ask)">
-              <span id="approvalLabel" class="pill-label">YOLO</span>
+            <button id="approvalBtn" class="pill" title="OMP's effective approval mode">
+              <span id="approvalLabel" class="pill-label">Approval</span>
               <span class="chev">▾</span>
             </button>
             <button id="usageBtn" class="usage-chip" title="Context usage this session" type="button">
@@ -649,73 +865,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       </div>
     </footer>
   </div>
+  <script nonce="${nonce}" src="${formUri}"></script>
+  <script nonce="${nonce}" src="${voiceUri}"></script>
   <script nonce="${nonce}" src="${scriptUri}"></script>
 </body>
 </html>`;
   }
 
-  private async pickModelAndApply(): Promise<void> {
-    const cfg = vscode.workspace.getConfiguration("ompChatExtend");
-    const ompPath = cfg.get<string>("ompPath", "omp") || "omp";
-    const current = this.currentModelLabel();
-    const selected = await pickModel(ompPath, current);
-    if (selected === undefined) {
-      return;
-    }
-    if (!selected.trim()) {
-      await this.sessions.restart({ model: undefined });
-    } else {
-      let provider = "";
-      let modelId = selected.trim();
-      const slash = modelId.indexOf("/");
-      if (slash > 0) {
-        provider = modelId.slice(0, slash);
-        modelId = modelId.slice(slash + 1);
-      }
-      try {
-        await this.sessions.setModel(provider, modelId);
-      } catch (err) {
-        logWarn("Live setModel failed; restarting session with chosen model", err);
-        await this.sessions.restart({ model: selected.trim() });
-      }
-    }
-    this.postState();
-  }
-  private async pickThinkingLevelAndApply(): Promise<void> {
-    if (!this.sessions.isReasoningSupported()) {
-      vscode.window.showInformationMessage("The active model does not support thinking / reasoning.");
-      return;
-    }
-    const current = this.sessions.getThinkingLevel() || "auto";
-    const levels: { label: string; detail?: string; value: string }[] = [
-      { label: "off", detail: "Disable thinking / reasoning", value: "off" },
-      { label: "minimal", detail: "Minimal thinking tokens", value: "minimal" },
-      { label: "low", detail: "Low reasoning effort", value: "low" },
-      { label: "medium", detail: "Balanced reasoning effort", value: "medium" },
-      { label: "high", detail: "Thorough reasoning effort", value: "high" },
-      { label: "xhigh", detail: "Extra high reasoning effort", value: "xhigh" },
-      { label: "max", detail: "Maximum reasoning effort", value: "max" },
-      { label: "auto", detail: "Default model reasoning behavior", value: "" },
-    ];
-
-    const items: vscode.QuickPickItem[] = levels.map((lvl) => ({
-      label: `${lvl.value === current || (lvl.value === "" && current === "auto") ? "$(check) " : ""}${lvl.label}`,
-      description: lvl.detail,
-    }));
-
-    const picked = await vscode.window.showQuickPick(items, {
-      title: "Select OMP Thinking / Reasoning Level",
-      placeHolder: `Current: ${current}`,
-    });
-    if (!picked) return;
-
-    const rawLabel = picked.label.replace(/^\$\([a-z-]+\)\s*/, "");
-    const chosen = levels.find((l) => l.label === rawLabel);
-    if (chosen !== undefined) {
-      await this.sessions.setThinkingLevel(chosen.value);
-      this.postState();
-    }
-  }
   toggleCollapseAll(expand?: boolean): void {
     this.post({ type: "toggleCollapseAll", expand });
   }
@@ -723,27 +879,29 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
   async toggleThinkingVisibility(): Promise<void> {
     this.showThinking = !this.showThinking;
     void this.workspaceState?.update("ompChatExtend.showThinking", this.showThinking);
-    this.postState();
+    this.postConfig();
   }
 
   async toggleTerminalVisibility(): Promise<void> {
     this.showTerminal = !this.showTerminal;
     void this.workspaceState?.update("ompChatExtend.showTerminal", this.showTerminal);
-    this.postState();
+    this.postConfig();
   }
 
   async toggleToolsVisibility(): Promise<void> {
     this.showTools = !this.showTools;
     void this.workspaceState?.update("ompChatExtend.showTools", this.showTools);
-    this.postState();
+    this.postConfig();
   }
   private async showTogglesMenu(): Promise<void> {
+    const origin = this.sessions.active();
+    const epoch = origin.generation;
     const isAdvOn = this.sessions.isAdvisorEnabled();
 
     const items: (vscode.QuickPickItem & { action: string })[] = [
       {
         label: `${isAdvOn ? "$(check) " : "$(circle-outline) "}Advisor`,
-        description: isAdvOn ? "Enabled — click to disable" : "Disabled — click to enable",
+        description: isAdvOn === undefined ? "Ask OMP for advisor status" : isAdvOn ? "Enabled — click to disable" : "Disabled — click to enable",
         action: "advisor",
       },
       {
@@ -766,12 +924,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       title: "OMP Chat Toggles",
       placeHolder: "Select a toggle or action",
     });
-    if (!picked) return;
+    if (!picked || this.sessions.active() !== origin || origin.generation !== epoch) return;
 
     switch (picked.action) {
       case "advisor":
-        await this.sessions.toggleAdvisor();
-        void this.workspaceState?.update("ompChatExtend.advisorEnabled", this.sessions.isAdvisorEnabled());
+        await origin.toggleAdvisor();
         break;
       case "thinkingVisibility":
         await this.toggleThinkingVisibility();
@@ -785,366 +942,109 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     }
   }
 
-  private async pickModeAndApply(): Promise<void> {
-    const selected = await pickMode(this.mode);
-    if (!selected) {
-      return;
-    }
-    this.mode = selected;
-    void this.workspaceState?.update("ompChatExtend.mode", this.mode);
-    this.postState();
+  private history(tabId: string) {
+    const origin = this.sessions.getSession(tabId);
+    return origin && captureHistory(this.sessions, tabId, text => this.draft(tabId, origin.generation, text));
   }
 
-  private async showTabPicker(): Promise<void> {
-    const cwd = this.sessions.getWorkspaceCwdPath();
-    const openIds = this.sessions.getOpenOmpSessionIds();
-    const activeTabId = this.sessions.getActiveId();
-
-    let history: Awaited<ReturnType<typeof listOmpSessions>> = [];
-    try {
-      history = await listOmpSessions(cwd);
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      logWarn("Could not load session history", err);
-      vscode.window.showWarningMessage(`Could not load session history: ${message}`);
-    }
-
-    let activeOmpSessionId: string | undefined;
-    for (const sessionId of openIds) {
-      const tabId = this.sessions.findTabIdBySessionId(sessionId);
-      if (tabId === activeTabId) {
-        activeOmpSessionId = sessionId;
-        break;
-      }
-    }
-
-    type HistoryPick = vscode.QuickPickItem & {
-      action: "new" | "open";
-      sessionId?: string;
-      title?: string;
-    };
-
-    const items: HistoryPick[] = [
-      {
-        label: "+ New chat",
-        description: "Start a fresh session",
-        action: "new",
-      },
-      ...history.map((session) => {
-        const isOpen = openIds.has(session.id);
-        const isActive = session.id === activeOmpSessionId;
-        const when = formatSessionWhen(session.updatedAt);
-        const icon = isActive ? "$(check)" : isOpen ? "$(comment-discussion)" : "$(history)";
-        return {
-          label: `${icon} ${session.title}`,
-          description: [isOpen ? "open" : undefined, when].filter(Boolean).join(" · "),
-          detail:
-            session.preview && session.preview !== session.title ? session.preview : session.id,
-          action: "open" as const,
-          sessionId: session.id,
-          title: session.title,
-        };
-      }),
-    ];
-
-    const picked = await vscode.window.showQuickPick(items, {
-      title: "Session history",
-      placeHolder: history.length
-        ? "Resume a past session or start a new chat"
-        : "No past sessions found — start a new chat",
-      matchOnDescription: true,
-      matchOnDetail: true,
-    });
-    if (!picked) {
-      return;
-    }
-    if (picked.action === "new") {
-      await this.sessions.newChat();
-    } else if (picked.sessionId) {
-      await this.sessions.openHistorySession(picked.sessionId, picked.title);
-    }
-    this.postState();
+  async historyActions(action: "menu" | "saved" = "menu", tabId = this.sessions.getActiveId()): Promise<void> {
+    await this.history(tabId)?.run(action);
   }
 
   private async showTabContextMenu(tabId: string): Promise<void> {
-    const title = this.sessions.getTabTitle(tabId) || "Chat";
-    const picked = await vscode.window.showQuickPick(
-      [
-        {
-          label: "$(edit) Rename…",
-          description: "Set a custom tab title",
-          action: "rename" as const,
-        },
-        {
-          label: "$(notebook) View as Plain Text",
-          description: "Open full session record in an editor",
-          action: "view" as const,
-        },
-        {
-          label: "$(export) Export as Plain Text…",
-          description: "Save transcript to a .txt file",
-          action: "export" as const,
-        },
-        {
-          label: "$(file-code) Export as HTML (Native OMP)…",
-          description: "Export clean interactive HTML transcript using OMP",
-          action: "exportHtml" as const,
-        },
-        {
-          label: "$(copy) Copy Plain Text",
-          description: "Copy full session record to clipboard",
-          action: "copy" as const,
-        },
-        {
-          label: "$(close) Close Tab",
-          description: "Dispose this session tab",
-          action: "close" as const,
-        },
-      ],
-      { title: title, placeHolder: "Session tab actions" },
-    );
-    if (!picked) {
-      return;
-    }
-    if (picked.action === "close") {
-      await this.sessions.closeTab(tabId);
-      this.postState();
-      return;
-    }
-    if (picked.action === "rename") {
-      await this.renameTab(tabId, title);
-      return;
-    }
-    if (picked.action === "exportHtml") {
-      await this.exportTabHtml(tabId);
-      return;
-    }
-    await this.handleTabTranscriptAction(tabId, picked.action);
-  }
-  private async exportTabHtml(tabId: string): Promise<void> {
-    try {
-      const res = await this.sessions.exportHtmlForTab(tabId);
-      if (res.path) {
-        const uri = vscode.Uri.file(res.path);
-        const action = await vscode.window.showInformationMessage(
-          `OMP session exported to HTML: ${path.basename(res.path)}`,
-          "Open in Browser",
-          "Reveal in File Explorer",
-        );
-        if (action === "Open in Browser") {
-          await vscode.env.openExternal(uri);
-        } else if (action === "Reveal in File Explorer") {
-          await vscode.commands.executeCommand("revealFileInOS", uri);
-        }
-      }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      vscode.window.showErrorMessage(`Failed to export session to HTML: ${msg}`);
-    }
+    const history = this.history(tabId);
+    const generation = this.sessions.getSession(tabId)?.generation;
+    if (!history) return;
+    const items = [
+      { label: "Rename session…", action: "rename" }, { label: "History, branches and labels…", action: "menu" },
+      { label: "Open full transcript", action: "view" }, { label: "Save as plain text…", action: "export" },
+      { label: "Export HTML…", action: "exportHtml" }, { label: "Copy full transcript", action: "copy" },
+      { label: "Share privately…", action: "share" }, { label: "Close tab", action: "close" },
+    ] as const;
+    const p = await vscode.window.showQuickPick(items, { title: this.sessions.getTabTitle(tabId) || "Session actions" });
+    if (generation !== this.sessions.getSession(tabId)?.generation) return;
+    if (p?.action === "close") await this.sessions.closeTab(tabId);
+    else if (p) await history.run(p.action);
   }
 
-  private async showUsageReport(): Promise<void> {
-    const stats = await this.sessions.getSessionStats();
-    const model = this.currentModelLabel();
-    const usage = this.sessions.getContextUsage();
+  async operatorActions(initial?: "settings" | "skills" | "agents", origin = this.sessions.active()): Promise<void> {
+    if (!vscode.workspace.isTrusted) throw new Error("Trust the workspace to run OMP.");
+    const { executable, cwd, scope } = origin.getHistoryCliLaunch();
+    await showOperatorActions(executable, cwd, initial, scope);
+  }
 
-    const tokens = (stats.tokens as Record<string, number> | undefined) ?? {};
-    const cost = typeof stats.cost === "number" ? stats.cost : null;
-    const userMsgs = stats.userMessages ?? 0;
-    const asstMsgs = stats.assistantMessages ?? 0;
-    const toolCalls = stats.toolCalls ?? 0;
-
-    const items: vscode.QuickPickItem[] = [];
-    items.push({
-      label: `$(hubot) Active Model: ${model}`,
-      description: cost != null ? `Estimated spend: $${cost.toFixed(4)}` : undefined,
-    });
-    if (usage) {
-      items.push({
-        label: `$(database) Context Window: ${usage.tokens.toLocaleString()} / ${usage.contextWindow.toLocaleString()} tokens (${usage.percent.toFixed(2)}%)`,
-        description: "Active session context fill level",
-      });
-    }
-    if (tokens.total || tokens.input || tokens.output) {
-      items.push({
-        label: `$(graph) Token Usage: ${Number(tokens.total || 0).toLocaleString()} total`,
-        description: `Input: ${Number(tokens.input || 0).toLocaleString()} · Output: ${Number(tokens.output || 0).toLocaleString()} · Reasoning: ${Number(tokens.reasoning || 0).toLocaleString()}`,
-      });
-      if (tokens.cacheRead) {
-        items.push({
-          label: `$(zap) Prompt Cache Reads: ${Number(tokens.cacheRead).toLocaleString()} tokens saved`,
-          description: "Cached prompt tokens reused across turns",
-        });
-      }
-    }
-    items.push({
-      label: `$(comment-discussion) Turn Messages: ${userMsgs} user, ${asstMsgs} assistant`,
-      description: `Executed ${toolCalls} tool calls this session`,
-    });
-
-    await vscode.window.showQuickPick(items, {
-      title: "OMP Session Context & Usage Report",
-      placeHolder: "Detailed session statistics directly from OMP RPC",
+  async sessionActions(action?: string, args?: string, tabId = this.sessions.getActiveId()): Promise<void> {
+    const session = this.sessions.getSession(tabId);
+    if (!session) return;
+    await session.ensureStarted();
+    const generation = session.generation;
+    await runSessionAction(session, action, args, async (text, images) => {
+      if (this.sessions.getSession(tabId)?.generation !== generation) return;
+      this.draft(tabId, generation, text, true);
+      for (const image of images ?? []) await this.attachments(session).attachImageBase64({ name: "restored-image", base64: image.data, mimeType: image.mimeType });
     });
   }
 
-
-  private async renameTab(tabId: string, currentTitle: string): Promise<void> {
-    const next = await vscode.window.showInputBox({
-      title: "Rename chat",
-      prompt: "Tab title",
-      value: currentTitle === "New chat" ? "" : currentTitle,
-      placeHolder: "Short session title",
-      validateInput: (value) => {
-        if (!value.trim()) {
-          return "Title cannot be empty";
-        }
-        if (value.trim().length > 80) {
-          return "Keep titles under 80 characters";
-        }
-        return undefined;
-      },
-    });
-    if (next == null) {
-      return;
+  async voiceActions(tabId = this.sessions.getActiveId()): Promise<void> {
+    await vscode.commands.executeCommand("ompChatExtend.sidebar.focus");
+    const session = this.sessions.getSession(tabId);
+    if (!session || !vscode.workspace.isTrusted || !this.isOrigin({ tabId, generation: session.generation })) return;
+    await session.ensureStarted();
+    let voice = this.voices.get(tabId);
+    if (!voice) {
+      voice = new VoiceController({ tabId, session, visible: () => this.visible && this.sessions.getActiveId() === tabId,
+        post: m => this.post(m), insertDraft: (id, gen, text) => this.draft(id, gen, text, true),
+        notify: reason => { void vscode.window.showWarningMessage(reason); } });
+      this.voices.set(tabId, voice);
     }
-    if (!this.sessions.renameTab(tabId, next)) {
-      vscode.window.showWarningMessage("That chat tab is no longer open.");
-      return;
-    }
-    this.postState();
+    await voice.open();
   }
 
-  private async onAutoTitleSettingChanged(): Promise<void> {
-    const enabled = vscode.workspace.getConfiguration("ompChatExtend").get<boolean>("autoTitle", true);
-    const choice = await vscode.window.showInformationMessage(
-      enabled
-        ? "Auto-title is on. Restart open chats so new sessions load the title extension?"
-        : "Auto-title is off. Restart open chats so current sessions stop generating titles?",
-      "Restart now",
-      "Later",
-    );
-    if (choice !== "Restart now") {
-      return;
-    }
-    try {
-      await this.sessions.restartAll();
-      this.postState();
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      logError("Failed to restart chats after autoTitle change", err);
-      vscode.window.showErrorMessage(`Could not restart chats: ${message}`);
-    }
-  }
-
-  private async handleTabTranscriptAction(
-    tabId: string,
-    action: "view" | "export" | "copy",
-  ): Promise<void> {
-    const title = this.sessions.getTabTitle(tabId) || "OMP Session";
-    let messages: Awaited<ReturnType<TabManager["getMessagesForTab"]>>;
-    try {
-      messages = await this.sessions.getMessagesForTab(tabId);
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      logError("Failed to load session transcript for export", err);
-      vscode.window.showErrorMessage(`Could not load session transcript: ${message}`);
-      return;
-    }
-    if (!messages) {
-      vscode.window.showWarningMessage("That chat tab is no longer open.");
-      return;
-    }
-
-    const sessionId = this.sessions.getSessionIdForTab(tabId);
-    const text = formatSessionPlainText(messages, {
-      title,
-      sessionId,
-      exportedAt: new Date(),
-    });
-
-    if (action === "copy") {
-      await vscode.env.clipboard.writeText(text);
-      vscode.window.setStatusBarMessage("Session transcript copied", 2000);
-      return;
-    }
-
-    if (action === "view") {
-      const doc = await vscode.workspace.openTextDocument({
-        content: text,
-        language: "markdown",
-      });
-      await vscode.window.showTextDocument(doc, { preview: false, preserveFocus: false });
-      return;
-    }
-
-    const defaultName = suggestExportFileName(title, sessionId);
-    const folders = vscode.workspace.workspaceFolders;
-    const defaultUri = folders?.[0]
-      ? vscode.Uri.joinPath(folders[0].uri, defaultName)
-      : vscode.Uri.file(defaultName);
-    const uri = await vscode.window.showSaveDialog({
-      defaultUri,
-      filters: {
-        "Plain Text": ["txt", "md"],
-        "All Files": ["*"],
-      },
-      saveLabel: "Export Session",
-      title: "Export session as plain text",
-    });
-    if (!uri) {
-      return;
-    }
-    await vscode.workspace.fs.writeFile(uri, Buffer.from(text, "utf8"));
-    vscode.window.setStatusBarMessage(`Exported session to ${uri.fsPath}`, 3000);
+  private async auth(action: "login" | "logout", tabId: string): Promise<void> {
+    const session = this.sessions.getSession(tabId);
+    if (!session) return;
+    await session.ensureStarted();
+    const scope = { tabId, generation: session.generation };
+    await this.interactions.auth(tabId, scope.generation, action, () => this.isOrigin(scope));
   }
 
   private async showMoreMenu(): Promise<void> {
-    const usage = this.sessions.getContextUsage();
-    const usageDesc = usage
-      ? `${usage.tokens.toLocaleString()} / ${usage.contextWindow.toLocaleString()} tokens (${usage.percent.toFixed(2)}%)`
-      : "No usage yet";
-    const picked = await vscode.window.showQuickPick(
-      [
-        { label: "Select model", description: this.currentModelLabel() },
-        { label: "Context usage", description: usageDesc },
-        { label: "File touch log", description: "Show edit/write/delete paths" },
-        { label: "Error log", description: "Show OMP Chat errors (auto-clears after 7 days)" },
-        { label: "Restart session", description: "Reload omp RPC bridge" },
-        { label: "Attach current file" },
-        { label: "Attach selection" },
-        { label: "Attach terminal output" },
-      ],
-      { title: "OMP" },
-    );
-    if (!picked) {
-      return;
-    }
-    if (picked.label === "Select model") {
-      await this.pickModelAndApply();
-    } else if (picked.label === "Context usage") {
-      vscode.window.showInformationMessage(`Context usage: ${usageDesc}`);
-    } else if (picked.label === "File touch log") {
-      showToolFileLog();
-    } else if (picked.label === "Error log") {
-      showErrorLog();
-    } else if (picked.label === "Restart session") {
-      await this.restart();
-    } else if (picked.label === "Attach current file") {
-      await vscode.commands.executeCommand("ompChatExtend.attachCurrentFile");
-    } else if (picked.label === "Attach selection") {
-      await vscode.commands.executeCommand("ompChatExtend.sendSelection");
-    } else if (picked.label === "Attach terminal output") {
-      await this.attachTerminal();
+    const tabId = this.sessions.getActiveId();
+    const history = this.history(tabId);
+    const generation = this.sessions.active().generation;
+    const selected = await vscode.window.showQuickPick([
+      "Session actions", "History and branches", "Operator actions", "Sign in", "Sign out", "Voice and dictation",
+      "Select model", "Context usage", "Display options", "File touch log", "Error log", "Restart session",
+    ], { title: "OMP", placeHolder: "Choose a workflow" });
+    if (!selected || !this.isOrigin({ tabId, generation })) return;
+    switch (selected) {
+      case "Session actions": await this.sessionActions(); break;
+      case "History and branches": await history?.run("menu"); break;
+      case "Operator actions": await this.operatorActions(); break;
+      case "Sign in": case "Sign out": await this.auth(selected === "Sign in" ? "login" : "logout", tabId); break;
+      case "Voice and dictation": await this.voiceActions(tabId); break;
+      case "Select model": await this.sessionActions("model"); break;
+      case "Context usage": await this.sessionActions("session-stats"); break;
+      case "Display options": await this.showTogglesMenu(); break;
+      case "File touch log": showToolFileLog(); break;
+      case "Error log": showErrorLog(); break;
+      case "Restart session": await this.restart(); break;
     }
   }
 
-  private async searchFiles(query: string, requestId: number): Promise<void> {
-    const files = await this.collectFileSuggestions(query);
-    this.post({ type: "fileResults", requestId, files });
+  private async searchFiles(msg: SessionScope & { query: string; requestId: number }): Promise<void> {
+    this.fileSearch?.cancel();
+    const work = this.fileSearch = new vscode.CancellationTokenSource();
+    try {
+      const files = await this.collectFileSuggestions(msg.query, work.token);
+      if (!work.token.isCancellationRequested && this.isOrigin(msg)) this.post({ type: "fileResults", requestId: msg.requestId, files });
+    } finally {
+      work.dispose();
+      if (this.fileSearch === work) this.fileSearch = undefined;
+    }
   }
 
-  private async collectFileSuggestions(query: string): Promise<FileSuggestItem[]> {
+  private async collectFileSuggestions(query: string, token: vscode.CancellationToken): Promise<FileSuggestItem[]> {
     const q = query.trim().toLowerCase();
     const results: FileSuggestItem[] = [];
     // Special @terminal entry — attaches recent integrated-terminal command output.
@@ -1233,7 +1133,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
         "**/*",
         "**/{node_modules,.git,dist,out,build,.venv,coverage,.next,target}/**",
         400,
+        token,
       );
+      if (token.isCancellationRequested) return [];
       for (const uri of uris) {
         const rel = vscode.workspace.asRelativePath(uri, false);
         push({
@@ -1294,143 +1196,47 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     return results.slice(0, 25);
   }
 
-  private isSlashCommand(command: string): boolean {
-    const id = (command || "").trim().replace(/^\//, "").toLowerCase();
-    const known: Record<string, true> = {
-      new: true,
-      clear: true,
-      stop: true,
-      restart: true,
-      model: true,
-      thinking: true,
-      advisor: true,
-      compact: true,
-      shake: true,
-      approval: true,
-      yolo: true,
-      cost: true,
-      mode: true,
-      attach: true,
-      files: true,
-      folder: true,
-      terminal: true,
-      cmd: true,
-      usage: true,
-      stats: true,
-      export: true,
-      history: true,
-      tabs: true,
-      help: true,
-    };
-    return Boolean(known[id]);
-  }
-
-  private async runSlashCommand(command: string, args?: string): Promise<void> {
-    const id = (command || "").trim().replace(/^\//, "").toLowerCase();
-    const argText = (args || "").trim();
-    switch (id) {
-      case "new":
-      case "clear":
-        await this.newChat();
+  private async slash(session: SessionManager, tabId: string, text: string, selected?: { name: string; source: string }, streamingBehavior?: "steer" | "followUp"): Promise<void> {
+    const generation = session.generation;
+    await session.ensureStarted();
+    if (!this.isOrigin({ tabId, generation }) || !this.visible) return;
+    const route = resolveSlashCommand(text, session.getCommands(), selected, localActions);
+    if (selected && route.kind === "unavailable") throw new Error(`/${route.name} is no longer available from the selected source.`);
+    if (isShareCommand(text) || (route.kind === "native" && route.command.source === "builtin" && route.command.name === "share")) {
+      await this.history(tabId)?.run("share");
+      return;
+    }
+    if (route.kind === "unavailable") throw new Error(`/${route.name} is not available through this OMP connection. Use the OMP terminal for its interactive UI.`);
+    if (route.kind === "text" || route.kind === "native") {
+      await session.send(route.kind === "native" ? route.text : text, streamingBehavior, route.kind === "native" ? route.command : undefined);
+      return;
+    }
+    const { name, args } = route;
+    switch (name) {
+      case "new": await this.newChat(); break;
+      case "clear": case "tree": case "fork": case "branch": await this.history(tabId)?.run(name, args); break;
+      case "rewind": await this.history(tabId)?.run("branch", args); break;
+      case "history": case "resume": await this.history(tabId)?.run("saved", args); break;
+      case "login": case "logout": await this.auth(name, tabId); break;
+      case "live": await this.voiceActions(tabId); break;
+      case "stop": session.abort(); break;
+      case "restart": await session.restart(); break;
+      case "settings": case "skills": case "agents": await this.operatorActions(name, session); break;
+      case "hub": case "subagents": await this.sessionActions("subagents", args, tabId); break;
+      case "queue":
+        if (args.trim()) await session.enqueue(args);
+        else await this.sessionActions("queue", undefined, tabId);
         break;
-      case "stop":
-        this.stop();
-        break;
-      case "restart":
-        await this.restart();
-        break;
-      case "model":
-        await this.pickModelAndApply();
-        break;
-      case "thinking":
-        if (argText) {
-          await this.sessions.setThinkingLevel(argText);
-          this.postState();
-        } else {
-          await this.pickThinkingLevelAndApply();
-        }
-        break;
-      case "advisor": {
-        const sub = argText.toLowerCase();
-        if (sub === "on" || sub === "off") {
-          await this.sessions.toggleAdvisor(sub);
-        } else if (sub === "status") {
-          await this.sessions.queryAdvisorStatus();
-        } else {
-          const items: vscode.QuickPickItem[] = [
-            { label: "$(play) Turn Advisor On", description: "on" },
-            { label: "$(stop) Turn Advisor Off", description: "off" },
-            { label: "$(info) Show Advisor Status", description: "status" },
-          ];
-          const picked = await vscode.window.showQuickPick(items, { title: "OMP Advisor" });
-          if (picked?.description === "on" || picked?.description === "off") {
-            await this.sessions.toggleAdvisor(picked.description);
-          } else if (picked?.description === "status") {
-            await this.sessions.queryAdvisorStatus();
-          }
-        }
-        break;
-      }
-      case "compact":
-        try {
-          await this.sessions.compact();
-          vscode.window.showInformationMessage("OMP context compacted and summarized successfully.");
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          vscode.window.showWarningMessage(`Compaction: ${msg}`);
-        }
-        this.postState();
-        break;
-      case "shake":
-        await this.sessions.send("/shake");
-        void this.sessions.refreshSessionState();
-        break;
-      case "approval":
-      case "yolo":
-        if (argText) {
-          this.approvalMode = argText.toLowerCase();
-          await this.sessions.restart({ approvalMode: this.approvalMode });
-          this.postState();
-        }
-        break;
-      case "mode":
-        await this.pickModeAndApply();
-        break;
-      case "attach":
-      case "files":
-        await this.attachFiles();
-        break;
-      case "folder":
-        await this.attachFolder();
-        break;
-      case "terminal":
-      case "cmd":
-        await this.attachTerminal();
-        break;
-      case "cost":
-      case "stats":
-      case "usage":
-        await this.showUsageReport();
-        break;
-      case "export":
-        await this.exportTabHtml(this.sessions.getActiveId() || "");
-        break;
-      case "history":
-      case "tabs":
-        await this.showTabPicker();
-        break;
-      case "help":
-        vscode.window.showInformationMessage(
-          "Commands: /new /stop /restart /model /thinking /advisor /mode /attach /folder /terminal /usage /stats /compact /export /history /help",
-        );
-        break;
-      default:
-        await this.sessions.send(`/${id}${argText ? ` ${argText}` : ""}`);
-        break;
+      default: await this.sessionActions(name, args, tabId); break;
     }
   }
 
   dispose(): void {
+    this.fileSearch?.cancel();
+    this.interactions.dispose();
+    for (const voice of this.voices.values()) voice.dispose();
+    this.voices.clear();
+    this.pendingDrafts.clear();
     for (const d of this.disposables) {
       d.dispose();
     }
