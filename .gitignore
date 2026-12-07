@@ -1,6 +1,7 @@
 node_modules/
 dist/
 *.vsix
+!/oh-my-pi-chat-extend-0.8.0-parity.vsix
 .DS_Store
 .vscode-test/
 *.log
